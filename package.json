@@ -1,7 +1,7 @@
 {
   "name": "weidan-workbench",
   "productName": "微单工坊",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "微单工坊 · 本地优先的个人创作工作台（桌面端，支持应用内自动更新）",
   "private": true,
   "license": "MIT",

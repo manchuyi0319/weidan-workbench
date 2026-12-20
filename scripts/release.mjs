@@ -203,7 +203,9 @@ function main() {
   const electronVer = fs.readFileSync(path.join(appDir, 'version'), 'utf8').trim();
   const manifest = {
     version,
-    electron: electronVer,
+    // +fast 标记：v1.2.2/1.2.3 旧更新器只认不带后缀的 electron 值，会走整包下载；
+    // 新版更新器会剥掉 + 后缀再比较，走 app.asar 快速更新
+    electron: `${electronVer}+fast`,
     app: { name: appZipName, size: appZipSize, sha256: sha256(appZipPath) },
     full: { name: zipName, size: zipSize, sha256: sha256(zipPath) },
   };

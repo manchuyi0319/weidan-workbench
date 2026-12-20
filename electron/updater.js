@@ -8,7 +8,9 @@
 // 用户数据（工作区文件夹、localStorage）只在本机，更新过程不上传任何数据。
 const { app, dialog } = require('electron');
 const path = require('path');
-const fs = require('fs');
+// 用 original-fs：Electron 默认 fs 会把 *.asar 路径当成「压缩包内部路径」拦截
+// （读 app.asar 本身会报 ENOENT，删含 app.asar 的目录会 EPERM），更新器必须直接读写 asar 文件
+const fs = require('original-fs');
 const os = require('os');
 const http = require('http');
 const https = require('https');
@@ -19,6 +21,13 @@ const REPO_OWNER = 'manchuyi0319';
 const REPO_NAME = 'weidan-workbench';
 const UA = 'weidan-workbench-updater';
 const STAGE_DIR = path.join(os.tmpdir(), 'weidan-update');
+
+// 更新过程关键步骤记到 %TEMP%/weidan-update.log，排错用（不含任何用户数据）
+function note(msg) {
+  try {
+    fs.appendFileSync(path.join(os.tmpdir(), 'weidan-update.log'), `[${new Date().toISOString()}] ${msg}\n`);
+  } catch (e) {}
+}
 
 // 测试时可指向本地模拟的 GitHub API；正式运行走 GitHub
 const apiLatestUrl = () =>
@@ -144,7 +153,8 @@ async function checkUpdate() {
   let kind = 'full';
   let picked = fullAsset;
   let sha256 = fullInfo ? fullInfo.sha256 : '';
-  if (manifest && manifest.electron === process.versions.electron && manifest.app && manifest.app.name) {
+  const manifestElectron = manifest ? String(manifest.electron || '').split('+')[0] : '';
+  if (manifest && manifestElectron === process.versions.electron && manifest.app && manifest.app.name) {
     const a = assets.find((x) => x.name === manifest.app.name);
     if (a) {
       kind = 'app';
@@ -298,6 +308,7 @@ async function downloadAndStage(info, onProgress) {
   if (!app.isPackaged) throw new Error('开发模式（未打包）不支持自动更新');
   if (process.platform !== 'win32') throw new Error('当前只支持 Windows 自动更新');
   if (!info || !info.available || !info.asset) throw new Error('没有可下载的安装包');
+  note(`update start kind=${info.kind} v${info.latest} asset=${info.asset.name} size=${info.asset.size}`);
 
   fs.rmSync(STAGE_DIR, { recursive: true, force: true, maxRetries: 2, retryDelay: 200 });
   const stageRoot = path.join(STAGE_DIR, 'v' + info.latest);
@@ -306,6 +317,7 @@ async function downloadAndStage(info, onProgress) {
   const zipPath = path.join(stageRoot, 'update.zip');
 
   await downloadAsset(info.asset, zipPath, onProgress);
+  note('downloaded ' + zipPath);
   if (onProgress) onProgress({ phase: 'extract' });
   await extractZip(zipPath, pkgDir);
   try { fs.rmSync(zipPath, { force: true }); } catch (e) {}
@@ -313,8 +325,11 @@ async function downloadAndStage(info, onProgress) {
   if (info.kind === 'app') {
     try {
       applyAppAsar(pkgDir);
+      note('app.asar replaced (fast update)');
+      try { fs.rmSync(STAGE_DIR, { recursive: true, force: true }); } catch (e) {}
       return { mode: 'app', version: info.latest };
     } catch (e) {
+      note('applyAppAsar failed: ' + ((e && e.message) || e));
       // 安装目录写不进（只读 / 被占用）就退回整包更新
       if (!info.fullAsset || info.fullAsset.name === info.asset.name) {
         throw new Error('写入更新文件失败：' + ((e && e.message) || e));
@@ -327,6 +342,7 @@ async function downloadAndStage(info, onProgress) {
 
 /** 整包更新：下载 151MB 完整 zip → 解压 → 启动临时目录里的新版本 exe 完成替换 */
 async function stageFullUpdate(info, onProgress) {
+  note('fallback full update start');
   fs.rmSync(STAGE_DIR, { recursive: true, force: true, maxRetries: 2, retryDelay: 200 });
   const stageRoot = path.join(STAGE_DIR, 'v' + info.latest);
   const pkgDir = path.join(stageRoot, 'pkg');
@@ -450,4 +466,5 @@ module.exports = {
   downloadAndStage,
   runApplyUpdate,
   cleanupStale,
+  note,
 };

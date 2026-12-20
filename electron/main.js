@@ -221,6 +221,7 @@ function registerIpc() {
       });
       return { ok: true, version: info.latest };
     } catch (e) {
+      updater.note('applyUpdate failed: ' + ((e && e.stack) || e));
       return { ok: false, error: String((e && e.message) || e) };
     }
   });
