@@ -13,6 +13,7 @@ const os = require('os');
 const http = require('http');
 const https = require('https');
 const { spawn } = require('child_process');
+const crypto = require('crypto');
 
 const REPO_OWNER = 'manchuyi0319';
 const REPO_NAME = 'weidan-workbench';
@@ -82,7 +83,39 @@ function cmpVer(a, b) {
   return 0;
 }
 
-/** 查询 GitHub 最新 Release，返回是否有新版本 */
+function assetInfo(a) {
+  if (!a) return null;
+  return {
+    name: a.name,
+    size: a.size || 0,
+    apiUrl: a.url || `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${a.id}`,
+    browserUrl: a.browser_download_url || '',
+  };
+}
+
+/** 读取 Release 里的小文本资产（如 update.json 清单），走 API 资源地址 */
+async function fetchAssetText(asset) {
+  const urls = [asset.apiUrl, asset.browserUrl].filter(Boolean);
+  let lastErr = null;
+  for (const url of urls) {
+    try {
+      const res = await openStream(url, { Accept: 'application/octet-stream' });
+      const body = await readBody(res);
+      if (res.statusCode === 200) return body.toString('utf8');
+      lastErr = new Error(`读取清单失败（HTTP ${res.statusCode}）`);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error('读取清单失败');
+}
+
+/**
+ * 查询 GitHub 最新 Release，返回是否有新版本。
+ * Release 里若有 update.json 清单：
+ *   - 清单里的 electron 版本与本机一致 → 走「快速更新」：只下载 app.asar 小包（约 0.2MB）
+ *   - Electron 版本变了（或没有清单）→ 走「整包更新」：下载 win-x64 完整 zip（约 151MB）
+ */
 async function checkUpdate() {
   const current = app.getVersion();
   const base = { ok: true, current, repo: `${REPO_OWNER}/${REPO_NAME}` };
@@ -91,23 +124,47 @@ async function checkUpdate() {
   const latest = String(rel.tag_name || '').replace(/^v/i, '');
   if (!latest) return { ...base, available: false, reason: '发布信息缺少版本号' };
   const assets = Array.isArray(rel.assets) ? rel.assets : [];
-  const asset = assets.find((a) => /win.*x64.*\.zip$/i.test(a.name)) || assets.find((a) => /\.zip$/i.test(a.name));
+
+  // 整包（首次下载 / Electron 运行时升级用）：文件名带 win...x64...zip
+  const fullAsset = assets.find((a) => /win.*x64.*\.zip$/i.test(a.name))
+    || assets.find((a) => /\.zip$/i.test(a.name) && !/-app\.zip$/i.test(a.name));
+
+  // 可选清单 update.json
+  let manifest = null;
+  const mAsset = assets.find((a) => a.name === 'update.json');
+  if (mAsset) {
+    try { manifest = JSON.parse(await fetchAssetText(assetInfo(mAsset))); } catch (e) { manifest = null; }
+  }
+
+  const fullInfo = assetInfo(fullAsset);
+  if (fullInfo) {
+    fullInfo.sha256 = manifest && manifest.full && manifest.full.name === fullInfo.name ? (manifest.full.sha256 || '') : '';
+  }
+
+  let kind = 'full';
+  let picked = fullAsset;
+  let sha256 = fullInfo ? fullInfo.sha256 : '';
+  if (manifest && manifest.electron === process.versions.electron && manifest.app && manifest.app.name) {
+    const a = assets.find((x) => x.name === manifest.app.name);
+    if (a) {
+      kind = 'app';
+      picked = a;
+      sha256 = manifest.app.sha256 || '';
+    }
+  }
+  const asset = assetInfo(picked);
+  if (asset) asset.sha256 = sha256;
   const available = cmpVer(latest, current) > 0 && !!asset;
   return {
     ...base,
     available,
     latest,
+    kind,
     notes: String(rel.body || '').slice(0, 4000),
     pageUrl: rel.html_url || `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases`,
     publishedAt: rel.published_at || '',
-    asset: asset
-      ? {
-          name: asset.name,
-          size: asset.size || 0,
-          apiUrl: asset.url || `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/assets/${asset.id}`,
-          browserUrl: asset.browser_download_url || '',
-        }
-      : null,
+    asset: picked ? asset : null,
+    fullAsset: fullInfo,
   };
 }
 
@@ -157,13 +214,29 @@ function downloadOne(url, dest, sizeHint, onProgress) {
   });
 }
 
-/** 先走 GitHub API 资源地址（api.github.com，可拿到 302 直链），失败再退回浏览器下载地址 */
+function sha256File(file) {
+  return new Promise((resolve, reject) => {
+    const h = crypto.createHash('sha256');
+    const s = fs.createReadStream(file);
+    s.on('data', (d) => h.update(d));
+    s.on('end', () => resolve(h.digest('hex')));
+    s.on('error', reject);
+  });
+}
+
+/** 先走 GitHub API 资源地址（api.github.com，可拿到 302 直链），失败再退回浏览器下载地址；有 sha256 就校验 */
 async function downloadAsset(asset, dest, onProgress) {
   const urls = [asset.apiUrl, asset.browserUrl].filter(Boolean);
   let lastErr = null;
   for (const url of urls) {
     try {
       await downloadOne(url, dest, asset.size || 0, onProgress);
+      if (asset.sha256) {
+        const got = await sha256File(dest);
+        if (got.toLowerCase() !== String(asset.sha256).toLowerCase()) {
+          throw new Error('更新包校验失败（SHA-256 不一致），已中止');
+        }
+      }
       return;
     } catch (e) {
       lastErr = e;
@@ -204,7 +277,23 @@ function findAppDir(root, exeName) {
   return null;
 }
 
-/** 下载 → 解压 → 启动临时目录里的新 exe（它会完成替换） */
+/** 快速更新：把解压出来的 resources/app.asar 原地覆盖到安装目录（Windows 允许运行中直接写文件，不允许 rename 覆盖） */
+function applyAppAsar(pkgDir) {
+  const stagedAsar = path.join(pkgDir, 'resources', 'app.asar');
+  if (!fs.existsSync(stagedAsar)) throw new Error('更新包里没有找到 resources/app.asar');
+  const target = path.join(path.dirname(app.getPath('exe')), 'resources', 'app.asar');
+  const newBuf = fs.readFileSync(stagedAsar);
+  let oldBuf = null;
+  try { oldBuf = fs.readFileSync(target); } catch (e) {}
+  try {
+    fs.writeFileSync(target, newBuf);
+  } catch (e) {
+    if (oldBuf) { try { fs.writeFileSync(target, oldBuf); } catch (_) {} }
+    throw e;
+  }
+}
+
+/** 下载 → 解压 → 快速更新（只换 app.asar）或整包更新（启动临时目录里的新 exe 完成替换） */
 async function downloadAndStage(info, onProgress) {
   if (!app.isPackaged) throw new Error('开发模式（未打包）不支持自动更新');
   if (process.platform !== 'win32') throw new Error('当前只支持 Windows 自动更新');
@@ -221,6 +310,37 @@ async function downloadAndStage(info, onProgress) {
   await extractZip(zipPath, pkgDir);
   try { fs.rmSync(zipPath, { force: true }); } catch (e) {}
 
+  if (info.kind === 'app') {
+    try {
+      applyAppAsar(pkgDir);
+      return { mode: 'app', version: info.latest };
+    } catch (e) {
+      // 安装目录写不进（只读 / 被占用）就退回整包更新
+      if (!info.fullAsset || info.fullAsset.name === info.asset.name) {
+        throw new Error('写入更新文件失败：' + ((e && e.message) || e));
+      }
+      return stageFullUpdate(info, onProgress);
+    }
+  }
+  return launchStagedExe(info, stageRoot, pkgDir, onProgress);
+}
+
+/** 整包更新：下载 151MB 完整 zip → 解压 → 启动临时目录里的新版本 exe 完成替换 */
+async function stageFullUpdate(info, onProgress) {
+  fs.rmSync(STAGE_DIR, { recursive: true, force: true, maxRetries: 2, retryDelay: 200 });
+  const stageRoot = path.join(STAGE_DIR, 'v' + info.latest);
+  const pkgDir = path.join(stageRoot, 'pkg');
+  fs.mkdirSync(pkgDir, { recursive: true });
+  const zipPath = path.join(stageRoot, 'update.zip');
+
+  await downloadAsset(info.fullAsset, zipPath, onProgress);
+  if (onProgress) onProgress({ phase: 'extract' });
+  await extractZip(zipPath, pkgDir);
+  try { fs.rmSync(zipPath, { force: true }); } catch (e) {}
+  return launchStagedExe(info, stageRoot, pkgDir, onProgress);
+}
+
+async function launchStagedExe(info, stageRoot, pkgDir, onProgress) {
   const exeName = path.basename(app.getPath('exe'));
   const stagedDir = findAppDir(pkgDir, exeName);
   if (!stagedDir) throw new Error('更新包里没有找到 ' + exeName);
@@ -247,7 +367,7 @@ async function downloadAndStage(info, onProgress) {
     child.once('error', reject);
     child.once('spawn', () => { child.unref(); resolve(); });
   });
-  return manifest;
+  return { mode: 'full', version: info.latest };
 }
 
 function pidAlive(pid) {

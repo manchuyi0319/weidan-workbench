@@ -1751,7 +1751,7 @@ function paintUpdateProgress() {
   } else if (p.phase === 'launch') {
     bar.style.width = '100%';
     txt.className = 'upd-text';
-    txt.textContent = '正在启动安装程序，应用即将重启…';
+    txt.textContent = '正在应用更新，应用即将重启…';
   } else if (p.phase === 'error') {
     txt.className = 'upd-text err';
     txt.textContent = p.message || '更新失败';

@@ -24,13 +24,19 @@
 
 - 启动约 2 秒后静默检查 GitHub 最新 Release（`releases/latest`），和当前版本比较。
 - 有新版本：左侧栏底部出现 **「发现新版本 vX · 点击更新」**；设置页也有「检查更新」按钮。
-- 点击后弹出更新说明，点「立即更新」：下载 zip → 解压到系统临时目录 → 用新版本替换安装目录 → 自动重启。
+- 点击后弹出更新说明，点「立即更新」：下载更新包 → 解压 → 替换 → 自动重启。
+- 更新包分两种，按需自动选：**Electron 运行时未变时只下载约 0.2 MB 的应用补丁**（`resources/app.asar`，原地替换后重启，秒级完成）；只有运行时升级才下载完整 zip（约 151 MB）。下载后按 Release 清单里的 SHA-256 校验，校验不过直接中止。
 - 更新只替换程序目录；用户选择的**工作区文件夹**与本地应用数据不会被改动，也不会上传任何数据。
 - 首次启动还会自动在桌面建一个指向当前 `微单工坊.exe` 的快捷方式；之后更新替换的是同一个目录，快捷方式继续有效（无需重建）。
 - 如果更新失败（网络中断、文件被占用等），应用会继续使用旧版本并把错误显示在更新弹窗里；重新打开后可再次更新。
 - 手动检查或想绕过自动流程：直接到 Releases 下载新 zip 解压覆盖即可（数据在工作区，不受影响）。
 
-发布说明：Release 的 tag 必须是 `v<package.json 的 version>`（如 `v1.2.1`），并附带一个 `win...x64...zip` 资产（或任意 `.zip`）。仓库里的 `npm run release` 会自动完成这些。
+发布说明：Release 的 tag 必须是 `v<package.json 的 version>`（如 `v1.2.1`），并附带：
+- `weidan-workbench-<版本>-win32-x64.zip` —— 完整包（给第一次下载的人）
+- `weidan-workbench-<版本>-app.zip` —— 快速更新包（仅 `resources/app.asar`）
+- `update.json` —— 清单（版本、所需 Electron 版本、上述两个包的 SHA-256）
+
+仓库里的 `npm run release` 会自动生成并上传这三样。
 
 ## 数据与隐私
 
@@ -98,7 +104,7 @@ npm run release
 # 可选：npm run release -- --notes "本次更新内容" / --skip-build / --sync-only
 ```
 
-脚本会：打包 → 压 zip 到 `dist/release/` → 把 git 跟踪的源码同步到 GitHub `main` → 创建 `v<版本>` Release 并上传 zip。
+脚本会：打包 → 压完整 zip 和快速更新包（app.asar）到 `dist/release/` 并生成 `update.json` → 把 git 跟踪的源码同步到 GitHub `main` → 创建 `v<版本>` Release 并上传这三个文件。
 已安装的旧版本下次启动（或点「检查更新」）就会看到新版本并一键升级。
 
 > 前置：已 `gh auth login`（有 `repo` 权限）。脚本走 GitHub API，不依赖 `git push` 直连。

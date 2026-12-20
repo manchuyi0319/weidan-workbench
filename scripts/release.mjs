@@ -17,6 +17,7 @@
 //
 // 前置：npm install 过；系统有 tar.exe（Win10+ 自带）；gh auth login 过（有 repo 权限）
 import { spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -189,6 +190,27 @@ function main() {
   const zipSize = fs.statSync(zipPath).size;
   log(`压缩完成：${zipName}（${(zipSize / 1048576).toFixed(1)} MB）`);
 
+  // 2b) 快速更新包：只含 resources/app.asar（约 0.2MB），应用内更新默认下这个
+  const appZipName = `weidan-workbench-${version}-app.zip`;
+  const appZipPath = path.join(relDir, appZipName);
+  try { fs.rmSync(appZipPath, { force: true }); } catch (e) {}
+  run(fs.existsSync(tarExe) ? tarExe : 'tar', ['-a', '-c', '-f', appZipPath, '-C', appDir, path.join('resources', 'app.asar')]);
+  const appZipSize = fs.statSync(appZipPath).size;
+  log(`压缩完成：${appZipName}（${(appZipSize / 1024).toFixed(0)} KB，应用内快速更新包）`);
+
+  // 更新清单：告诉应用该下哪个包 + SHA-256 校验
+  const sha256 = (f) => crypto.createHash('sha256').update(fs.readFileSync(f)).digest('hex');
+  const electronVer = fs.readFileSync(path.join(appDir, 'version'), 'utf8').trim();
+  const manifest = {
+    version,
+    electron: electronVer,
+    app: { name: appZipName, size: appZipSize, sha256: sha256(appZipPath) },
+    full: { name: zipName, size: zipSize, sha256: sha256(zipPath) },
+  };
+  const manifestPath = path.join(relDir, 'update.json');
+  fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), 'utf8');
+  log(`更新清单 update.json：electron ${electronVer}，快速包 ${(appZipSize / 1024).toFixed(0)} KB`);
+
   // 3) 同步源码
   const sha = syncSource();
   if (flag('--sync-only')) {
@@ -203,17 +225,21 @@ function main() {
   const notesText = opt('--notes-file')
     ? fs.readFileSync(path.resolve(ROOT, opt('--notes-file')), 'utf8')
     : (opt('--notes') ||
-      `### 微单工坊 ${tag}\n\n- 应用内更新：启动后自动检查新版本，点击左侧提示即可下载、替换并重启完成升级\n- 用户数据只存本机工作区，更新不上传任何数据\n`);
+      `### 微单工坊 ${tag}\n\n- 应用内更新：启动后自动检查新版本，点击左侧提示即可下载、替换并重启完成升级（Electron 运行时不变时只下载约 0.2 MB 的应用补丁）\n- 用户数据只存本机工作区，更新不上传任何数据\n`);
   const notesPath = path.join(os.tmpdir(), `weidan-release-notes-${process.pid}.md`);
   fs.writeFileSync(notesPath, notesText, 'utf8');
-  log(`创建 Release ${tag} 并上传安装包（${(zipSize / 1048576).toFixed(1)} MB，上传需要一点时间）`);
+  log(`创建 Release ${tag} 并上传完整安装包（${(zipSize / 1048576).toFixed(1)} MB，上传需要一点时间）`);
   const r = spawnSync('gh', ['release', 'create', tag, zipPath, '--repo', SLUG, '--target', 'main', '--title', `微单工坊 ${tag}`, '--notes-file', notesPath], {
     cwd: ROOT,
     stdio: 'inherit',
   });
   try { fs.rmSync(notesPath, { force: true }); } catch (e) {}
   if (r.status !== 0) die('创建 Release 失败');
-  log(`发布完成：https://github.com/${SLUG}/releases/tag/${tag}（源码 ${String(sha).slice(0, 7)}）`);
+
+  log('上传快速更新包与 update.json');
+  const up = spawnSync('gh', ['release', 'upload', tag, appZipPath, manifestPath, '--repo', SLUG], { cwd: ROOT, stdio: 'inherit' });
+  if (up.status !== 0) die('上传快速更新包失败');
+  log(`发布完成：https://github.com/${SLUG}/releases/tag/${tag}（源码 ${String(sha).slice(0, 7)}，快速包 ${(appZipSize / 1024).toFixed(0)} KB）`);
 }
 
 main();

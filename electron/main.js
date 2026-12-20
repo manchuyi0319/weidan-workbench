@@ -207,11 +207,18 @@ function registerIpc() {
       const onProgress = (p) => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('wb:updateProgress', p);
       };
-      await updater.downloadAndStage(info, onProgress);
-      setTimeout(() => {
-        if (httpServer) { try { httpServer.close(); } catch (e) {} }
-        app.quit();
-      }, 600);
+      await updater.downloadAndStage(info, onProgress).then((result) => {
+        if (result && result.mode === 'app') {
+          // 已原地替换 resources/app.asar：重启进程加载新版本
+          setTimeout(() => { app.relaunch(); app.exit(0); }, 600);
+        } else {
+          setTimeout(() => {
+            if (httpServer) { try { httpServer.close(); } catch (e) {} }
+            app.quit();
+          }, 600);
+        }
+        return result;
+      });
       return { ok: true, version: info.latest };
     } catch (e) {
       return { ok: false, error: String((e && e.message) || e) };
