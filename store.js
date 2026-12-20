@@ -101,6 +101,30 @@ export function emptyState() {
       gen: {
         llm: { apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', temperature: 0.8 },
         defaultVideoModel: 'happywan',
+        // 成片与配音（本地免费：Edge 朗读 / Windows 离线语音 + ffmpeg + AI 标识）
+        pipeline: {
+          mode: 'auto', // auto | frames（分镜图运镜）| shots（逐镜视频模型）| whole（整片视频模型直出）
+          voice: 'zh-CN-XiaoxiaoNeural',
+          rate: 0,
+          ttsEngine: 'auto', // auto | edge | sapi
+          subtitle: { enabled: true, scale: 1, position: 'bottom', color: 'white' },
+          aiLabel: true,
+          aiLabelText: '内容由AI生成',
+          bgmPath: '',
+          bgmVolume: 0.15,
+          voiceVolume: 1,
+          ffmpegPath: '',
+          resolution: '720p', // 视频模型输出分辨率（按平台支持回退）
+          keepNativeAudio: true, // 视频模型原生声音：该镜没填口播时保留
+        },
+        // 线上视频模型平台（用户自己的 Key，只存本机；按平台计费，不接不产生费用）
+        video: {
+          happywan: { enabled: false, apiKey: '', baseUrl: 'https://dashscope.aliyuncs.com', model: 'happywan-prime', apiStyle: 'dashscope' },
+          magi2: { enabled: false, apiKey: '', baseUrl: 'https://api.sand.ai', model: 'magi-2', apiStyle: 'sandai' },
+          seedance26: { enabled: false, apiKey: '', baseUrl: 'https://ark.cn-beijing.volces.com', model: 'doubao-seedance-2-6-261215', apiStyle: 'ark' },
+          jimeng: { enabled: false, apiKey: '', baseUrl: 'https://ark.cn-beijing.volces.com', model: 'doubao-seedance-2-6-261215', apiStyle: 'ark' },
+          muse: { enabled: false, apiKey: '', baseUrl: '', model: 'muse', apiStyle: 'ark' },
+        },
       },
     },
     templates: DEFAULT_TEMPLATES.map(t => JSON.parse(JSON.stringify(t))),
@@ -125,6 +149,13 @@ export function normalizeState(s) {
   out.settings.api = Object.assign({}, base.settings.api, (s.settings || {}).api || {});
   out.settings.gen = Object.assign({}, base.settings.gen, (s.settings || {}).gen || {});
   out.settings.gen.llm = Object.assign({}, base.settings.gen.llm, ((s.settings || {}).gen || {}).llm || {});
+  const sgen = (s.settings || {}).gen || {};
+  out.settings.gen.pipeline = Object.assign({}, base.settings.gen.pipeline, sgen.pipeline || {});
+  out.settings.gen.pipeline.subtitle = Object.assign({}, base.settings.gen.pipeline.subtitle, (sgen.pipeline || {}).subtitle || {});
+  out.settings.gen.video = Object.assign({}, base.settings.gen.video);
+  for (const pid of Object.keys(base.settings.gen.video)) {
+    out.settings.gen.video[pid] = Object.assign({}, base.settings.gen.video[pid], (sgen.video || {})[pid] || {});
+  }
   out.settings.tools = Array.isArray((s.settings || {}).tools) ? s.settings.tools : base.settings.tools;
   out.templates = Array.isArray(s.templates) && s.templates.length ? s.templates : base.templates;
   out.sizePresets = Array.isArray(s.sizePresets) && s.sizePresets.length ? s.sizePresets : base.sizePresets;

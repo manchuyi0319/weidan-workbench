@@ -251,8 +251,25 @@ export async function blobUrlAt(root, relPath) {
   return URL.createObjectURL(f);
 }
 
-/** 生成交付包：复制当前版本文件 + 写 交付说明.txt */
-export async function buildDeliveryPack(root, order, task) {
+/** 桌面端：工作区相对路径 → 本机绝对路径（成片合成 / 配音落盘用）；浏览器模式不支持，抛错 */
+export function nativePath(handle, relPath) {
+  if (!handle || !handle.nativeRoot || !NA || !NA.resolvePath) throw new Error('本功能需要桌面客户端（Windows 版）并已连接工作区');
+  return NA.resolvePath(handle.nativeRoot, relPath);
+}
+
+/** 桌面端：选择一个本机文件，返回绝对路径（取消返回 null） */
+export async function pickAbsFile(opts = {}) {
+  if (!NA || !NA.pickFile) throw new Error('选择本机文件需要桌面客户端');
+  return await NA.pickFile(opts);
+}
+
+/** 桌面端：在资源管理器中显示工作区文件 */
+export function revealAt(handle, relPath) {
+  if (!handle || !handle.nativeRoot || !NA || !NA.reveal) return false;
+  try { NA.reveal(handle.nativeRoot, relPath, ''); return true; } catch (e) { return false; }
+}
+
+/** 生成交付包：复制当前版本文件 + 写 交付说明.txt */export async function buildDeliveryPack(root, order, task) {
   const ver = task.versions.find(v => v.id === task.currentVersion) || task.versions[task.versions.length - 1];
   if (!ver) throw new Error('任务没有可交付的版本');
   const destDir = `交付包/${order.no}/${task.name}`;
@@ -282,6 +299,15 @@ export function deliveryNoteText(order, task, ver) {
   L.push('');
   L.push('【修改记录】');
   (task.notes || []).forEach(n => L.push(`${n.done ? '[已处理]' : '[未处理]'} ${n.text}（${n.createdAt || ''}）`));
+  L.push('');
+  L.push('【AI 生成说明】');
+  if (ver.meta && ver.meta.ai) {
+    L.push(`本版本含 AI 生成内容：${ver.meta.modeLabel || 'AI 成片'}${ver.meta.provider ? '（视频模型：' + ver.meta.provider + '）' : ''}`);
+    L.push(ver.meta.aiLabel ? `成片画面已标注「${ver.meta.aiLabel}」` : '成片未加画面标识（已在设置中关闭），请按平台要求自行声明 AI 生成内容');
+    if (ver.meta.voiceEngine) L.push(`配音：${ver.meta.voiceEngine === 'sapi' ? 'Windows 离线语音' : 'Edge 在线朗读（免费）'}`);
+  } else {
+    L.push('本版本无 AI 成片记录（手动制作 / 上传素材）。');
+  }
   L.push('');
   L.push(`生成时间：${new Date().toLocaleString('zh-CN')}`);
   return L.join('\r\n');

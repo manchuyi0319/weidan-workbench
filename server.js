@@ -6,6 +6,7 @@ const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const { URL } = require('url');
+const { handleMedia } = require('./media/router');
 
 const ROOT = __dirname;
 const DEFAULT_COMFY = process.env.COMFY_URL || 'http://127.0.0.1:3198';
@@ -24,6 +25,9 @@ const MIME = {
   '.ico': 'image/x-icon',
   '.txt': 'text/plain; charset=utf-8',
   '.woff2': 'font/woff2',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.mp4': 'video/mp4',
 };
 
 function sendJson(res, code, obj) {
@@ -106,6 +110,17 @@ function createHandler({ comfyUrl = DEFAULT_COMFY } = {}) {
 
     if (pathname === '/api/health') {
       return sendJson(res, 200, { ok: true, comfy: COMFY, root: ROOT });
+    }
+
+    // 本地媒体能力：免费配音 / ffmpeg 检测 / 成片合成（桌面端主进程内嵌运行，网页模式同样可用）
+    if (pathname === '/api/tts' || pathname.startsWith('/api/media/')) {
+      handleMedia(req, res, pathname, u).then((handled) => {
+        if (!handled) sendJson(res, 404, { error: '未知的媒体接口：' + pathname });
+      }).catch((err) => {
+        if (!res.headersSent) sendJson(res, 500, { error: String((err && err.message) || err) });
+        else try { res.end(); } catch (e) {}
+      });
+      return;
     }
 
     if (pathname === '/api/proxy') {

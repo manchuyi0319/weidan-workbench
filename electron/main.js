@@ -142,6 +142,34 @@ function registerIpc() {
     return { name: path.basename(full), size: copy.length, bytes: copy };
   });
 
+  // 成片 / 配音 / BGM 用：工作区相对路径 → 本机绝对路径（限制在工作区内）
+  // 同步版：页面里 nativePath() 是同步取值（拼 ffmpeg 参数必须当场拿到字符串，不能是 Promise）
+  ipcMain.on('wb:resolveSync', (e, root, relPath) => {
+    try { e.returnValue = { ok: true, path: safeJoin(root, relPath) }; }
+    catch (err) { e.returnValue = { ok: false, error: String((err && err.message) || err) }; }
+  });
+  ipcMain.handle('wb:resolve', (e, root, relPath) => safeJoin(root, relPath));
+
+  // 选择本机文件（BGM 音频、ffmpeg.exe 等），返回绝对路径
+  ipcMain.handle('wb:pickFile', async (e, opts = {}) => {
+    const r = await dialog.showOpenDialog(mainWindow, {
+      title: opts.title || '选择文件',
+      properties: ['openFile'],
+      filters: Array.isArray(opts.filters) && opts.filters.length ? opts.filters : undefined,
+    });
+    if (r.canceled || !r.filePaths.length) return null;
+    return r.filePaths[0];
+  });
+
+  // 在资源管理器中显示文件（工作区内相对路径或绝对路径）
+  ipcMain.handle('wb:reveal', (e, root, relPath, absPath) => {
+    try {
+      const target = (root && relPath) ? safeJoin(root, relPath) : String(absPath || '');
+      if (target && fs.existsSync(target)) shell.showItemInFolder(target);
+      return true;
+    } catch (err) { return false; }
+  });
+
   ipcMain.handle('wb:scanInbox', (e, root) => {
     const out = [];
     const inbox = safeJoin(root, '回收槽');

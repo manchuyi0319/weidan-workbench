@@ -7,6 +7,11 @@ import { llmConfigured, llmCfg, writeStoryboard, polishShotPrompt, testConnectio
 import { ASPECTS, aspectSize, newShot, ensureStoryboard, totalDur, storyboardText, normalizeStoryboard, newFreeStoryboard } from './storyboard.js';
 import { VIDEO_MODELS, modelInfo, guideOf, compileShot, compileStoryboard, lintPrompt } from './prompt-guides.js';
 import {
+  VIDEO_PROVIDERS, API_STYLES, providerDef, videoCfg, videoReady, readyProviders,
+  pickVideoProvider, fitParams, validateVideoConfig, generateVideo,
+} from './adapters/video.js';
+import { getMediaStatus, ttsGenerate, probeMedia, startAssemble, waitAssemble, cancelAssemble } from './adapters/media.js';
+import {
   ORDER_STATUS, TASK_STATUS, TASK_STATUS_COLOR, ORDER_STATUS_COLOR, SCENE_CATEGORIES,
   uid, nowISO, today, emptyState, normalizeState, nextOrderNo, safeName, templateOf,
   buildPrompt, buildContract, splitTasksFromDeliverables, copyText, esc, fmtSize, monthKey,
@@ -158,7 +163,7 @@ const PAGE_META = {
   overview: ['总览', '一眼看清正在跑的单与待处理的事'],
   orders: ['订单', '接单、拆任务、复制履约单'],
   line: ['生产线', '任务看板：拖拽改变状态'],
-  studio: ['生成台', '一键成片：DeepSeek 写分镜 → 逐镜出画面 → 按模型官方格式编译视频提示词'],
+  studio: ['生成台', '一键成片：DeepSeek 写分镜 → 逐镜出画面 → 配音 / 字幕 → 线上视频模型或本地运镜 → 合成 MP4 入库交付'],
   inbox: ['回收槽', '外部工具出稿 → 扫描 → 入库为版本'],
   assets: ['素材库', '产品图、logo、参考图、字体'],
   templates: ['模板与报价', '按品类预置交付物 / 工期 / 修改次数 / 验收清单'],
@@ -211,6 +216,13 @@ function renderOverview(view) {
   const tools = (state.settings.tools || []).map(t => `<a class="btn sm" href="${esc(t.url)}" target="_blank" rel="noreferrer">${esc(t.name)} ↗</a>`).join('');
 
   view.innerHTML = `
+    <div class="ov-film">
+      <div>
+        <b>一键成片</b>
+        <span>写分镜 → 出画面 → 配音字幕 → 合成 MP4，在生成台点一次跑完全程。</span>
+      </div>
+      <button class="btn primary" id="ovStudio">▶ 去生成台一键成片</button>
+    </div>
     <div class="grid stats">
       <div class="stat" data-goto="orders" style="cursor:pointer"><div class="k">进行中订单 →</div><div class="v">${active.length}<small>单</small></div></div>
       <div class="stat" data-goto="line" style="cursor:pointer"><div class="k">待审稿 →</div><div class="v">${review.length}<small>项</small></div></div>
@@ -220,9 +232,10 @@ function renderOverview(view) {
     ${state.orders.length === 0 ? `
       <div class="empty">
         <b>还没有订单</b>
-        先新建一单，或者载入一份示例数据看看流程。
+        直接去生成台出一支成片（不需要订单），或者新建一单 / 载入示例数据看看流程。
         <div class="row" style="justify-content:center;margin-top:12px">
-          <button class="btn primary" id="ovNew">新建订单</button>
+          <button class="btn primary" id="ovStudio2">去生成台一键成片</button>
+          <button class="btn" id="ovNew">新建订单</button>
           <button class="btn" id="ovSample">载入示例数据</button>
         </div>
       </div>` : `
@@ -261,6 +274,8 @@ function renderOverview(view) {
 
   const ovNew = $('#ovNew', view); if (ovNew) ovNew.onclick = openNewOrderModal;
   const ovSample = $('#ovSample', view); if (ovSample) ovSample.onclick = loadSample;
+  const ovStudio = $('#ovStudio', view); if (ovStudio) ovStudio.onclick = () => go('studio');
+  const ovStudio2 = $('#ovStudio2', view); if (ovStudio2) ovStudio2.onclick = () => go('studio');
   const ovScan = $('#ovScan', view); if (ovScan) ovScan.onclick = async () => { await scanInbox(); go('inbox'); };
   $$('tr[data-order]', view).forEach(tr => {
     tr.onclick = () => { ui.orderId = tr.dataset.order; page = 'orders'; render(); };
@@ -936,13 +951,25 @@ async function previewFile(relPath) {
   try {
     const file = await FSA.readFileAt(ws.handle, relPath);
     const url = URL.createObjectURL(file);
-    const isImg = (file.type || '').startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(relPath);
+    const type = file.type || '';
+    const isImg = type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(relPath);
+    const isVid = type.startsWith('video/') || /\.(mp4|mov|webm|m4v)$/i.test(relPath);
+    const isAud = type.startsWith('audio/') || /\.(mp3|wav|m4a|ogg|aac)$/i.test(relPath);
     const m = modalOpen(`
       <h2>${esc(relPath.split('/').pop())}</h2>
       <div class="modal-sub mono">${esc(relPath)} · ${fmtSize(file.size)}</div>
-      ${isImg ? `<img src="${url}" style="max-width:100%;border-radius:8px;border:1px solid var(--line)" />` : `<div class="muted">该文件类型不支持预览。</div>`}
-      <div class="modal-actions"><button class="btn" id="pvOk">关闭</button></div>`, true);
-    $('#pvOk', m).onclick = () => { URL.revokeObjectURL(url); modalClose(); };
+      ${isImg ? `<img src="${url}" style="max-width:100%;border-radius:8px;border:1px solid var(--line)" />`
+        : isVid ? `<video src="${url}" controls autoplay playsinline style="max-width:100%;max-height:70vh;border-radius:8px;background:#000"></video>`
+        : isAud ? `<audio src="${url}" controls autoplay style="width:100%"></audio>`
+        : `<div class="muted">该文件类型不支持预览。<button class="btn sm" id="pvReveal">在文件夹中显示</button></div>`}
+      <div class="modal-actions">${isVid || isImg ? `<button class="btn sm" id="pvReveal">在文件夹中显示</button>` : ''}<button class="btn" id="pvOk">关闭</button></div>`, true);
+    const rv = $('#pvReveal', m);
+    if (rv) rv.onclick = () => { FSA.revealAt(ws.handle, relPath); };
+    $('#pvOk', m).onclick = () => {
+      const v = $('video', m); if (v) v.pause();
+      const a = $('audio', m); if (a) a.pause();
+      URL.revokeObjectURL(url); modalClose();
+    };
   } catch (e) { toast('读取失败：' + e.message, true); }
 }
 
@@ -1026,8 +1053,15 @@ function shotCardHtml(sb, s, i) {
           ${frameThumb ? `<img src="${esc(frameThumb)}" alt="分镜图" />` : '<span>分镜图 / 首帧<br/>未生成</span>'}
         </div>
         <div class="row">
-          <button class="btn sm accent" data-sh-img="${esc(s.id)}" ${busy ? 'disabled' : ''}>生成画面</button>
+          <button class="btn sm accent" data-sh-img="${esc(s.id)}" ${busy ? 'disabled' : ''}>${frameThumb ? '重出画面' : '生成画面'}</button>
           <span class="hint">${esc(adapterById(sb.imageChannel || 'comfyui').label || '')}</span>
+        </div>
+        <div class="shot-assets">
+          <span class="chip ${s.voiceFile ? 'ok' : ''}">${s.voiceFile ? `配音 ${Number(s.voiceFile.dur || 0).toFixed(1)}s${s.voiceFile.engine === 'sapi' ? '·离线' : ''}` : '未配音'}</span>
+          ${s.voiceFile ? `<button class="btn sm ghost" data-sh-voice="${esc(s.id)}">试听</button>` : ''}
+          <span class="chip ${s.video ? 'ok' : ''}">${s.video ? `视频 ${Number(s.video.dur || 0).toFixed(1)}s${s.video.provider ? ' · ' + esc(s.video.provider) : ''}` : '未出视频'}</span>
+          ${s.video ? `<button class="btn sm ghost" data-video-preview="${esc(s.video.path)}">预览</button>` : ''}
+          <button class="btn sm" data-sh-video="${esc(s.id)}" ${busy ? 'disabled' : ''}>${s.video ? '重出视频' : '生成此镜视频'}</button>
         </div>
         <div class="field"><label>生图提示词 <span class="hint">（空 = 画面 + 风格）</span></label><textarea class="input" data-f="imagePrompt" style="min-height:44px">${esc(s.imagePrompt)}</textarea></div>
         <div class="field"><label>视频提示词 · ${esc(modelInfo(sb.model).name)}</label><textarea class="input mono-sm" data-f="videoPrompt" style="min-height:120px" placeholder="点「按官方格式生成」自动编译，或让 DeepSeek 按官方规范优化">${esc(s.videoPrompt)}</textarea></div>
@@ -1089,39 +1123,134 @@ function pickAssetModal() {
   });
 }
 
-async function generateShotImage(view, t, o, sb, s) {
-  if (ws.status !== 'granted' || !ws.handle) { toast('先连接工作区文件夹（设置 → 工作区）', true); return; }
-  if (studio.busyShot[s.id]) return;
+function shotImagePrompt(sb, s) {
   const visual = (s.visual || '').trim();
-  const prompt = [((s.imagePrompt || '').trim() || visual), (s.imagePrompt ? '' : (s.camera || '').trim()), (s.imagePrompt ? '' : (sb.style || '').trim())].filter(Boolean).join('，');
-  if (!prompt) { toast('先填「画面」或「生图提示词」', true); return; }
+  return [((s.imagePrompt || '').trim() || visual), (s.imagePrompt ? '' : (s.camera || '').trim()), (s.imagePrompt ? '' : (sb.style || '').trim())].filter(Boolean).join('，');
+}
+
+function fileToDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(String(fr.result));
+    fr.onerror = () => reject(new Error('读取图片失败'));
+    fr.readAsDataURL(file);
+  });
+}
+
+/** 生成（或复用）一镜的分镜图，返回 s.frame */
+async function ensureShotFrame(t, o, sb, s, onStatus) {
+  if (s.frame && s.frame.path) return s.frame;
+  if (ws.status !== 'granted' || !ws.handle) throw new Error('先连接工作区文件夹（设置 → 工作区）');
+  const prompt = shotImagePrompt(sb, s);
+  if (!prompt) throw new Error('镜头还没填「画面」或「生图提示词」');
   const adp = adapterById(sb.imageChannel || 'comfyui');
   const { width, height } = aspectSize(sb.aspect);
+  const results = await adp.generate({
+    state, prompt, negative: '水印, 文字变形, 乱码文字, 多余手指, 低清晰度', width, height, count: 1,
+    onStatus: onStatus || (() => {}),
+  });
+  const r0 = results && results[0];
+  if (!r0 || !r0.blob) throw new Error('通道没有返回图片');
+  const ext = (r0.ext || 'png').toLowerCase();
+  const type = r0.blob.type || ('image/' + (ext === 'jpg' ? 'jpeg' : ext));
+  const dir = `素材库/分镜/${safeName(o.no || '未编号')}_${safeName(t.name)}`;
+  const fname = `${safeName(t.name)}_${s.id.slice(-3)}_${Date.now().toString(36)}.${ext}`;
+  const rel = `${dir}/${fname}`;
+  await FSA.writeFileAt(ws.handle, rel, r0.blob);
+  const thumb = await FSA.makeThumb(new File([r0.blob], fname, { type }), 480);
+  s.frame = { path: rel, thumb, name: fname };
+  s.status = '已有画面';
+  sb.updatedAt = nowISO();
+  saveState();
+  return s.frame;
+}
+
+/** 生成（或复用）一镜的口播配音，返回 s.voiceFile；配音变长时自动延长镜头时长 */
+async function ensureShotVoice(t, o, sb, s, { signal } = {}) {
+  const text = String(s.voice || '').trim();
+  if (!text) return null;
+  const pl = state.settings.gen.pipeline;
+  const wantEngine = pl.ttsEngine || 'auto';
+  const vf = s.voiceFile;
+  if (vf && vf.path && vf.text === text && vf.voice === pl.voice && Number(vf.rate) === Number(pl.rate)
+    && (wantEngine === 'auto' || vf.engine === wantEngine)) return vf;
+  if (ws.status !== 'granted' || !ws.handle) throw new Error('先连接工作区文件夹（设置 → 工作区）');
+  const r = await ttsGenerate({ text, voice: pl.voice, rate: Number(pl.rate) || 0, engine: wantEngine, signal });
+  const dir = `素材库/配音/${safeName(o.no || '未编号')}_${safeName(t.name)}`;
+  const fname = `${safeName(t.name)}_${s.id.slice(-3)}_${Date.now().toString(36)}.${r.ext}`;
+  const rel = `${dir}/${fname}`;
+  await FSA.writeFileAt(ws.handle, rel, r.blob);
+  let dur = 0;
+  try {
+    const abs = FSA.nativePath(ws.handle, rel);
+    const pr = await probeMedia(abs, pl.ffmpegPath || '');
+    dur = Number(pr.duration) || 0;
+  } catch (e) { dur = 0; }
+  if (!dur || !isFinite(dur)) {
+    const factor = 1 + Math.max(-50, Math.min(100, Number(pl.rate) || 0)) / 100;
+    dur = Math.max(0.6, Array.from(text.replace(/\s+/g, '')).length / 4.6 / factor);
+  }
+  dur = Math.round(dur * 100) / 100;
+  s.voiceFile = { path: rel, dur, voice: pl.voice, rate: Number(pl.rate) || 0, text, ext: r.ext, engine: r.engine, fallback: r.fallback || '' };
+  const need = Math.ceil(dur + 0.35);
+  if ((Number(s.dur) || 0) < need) s.dur = Math.max(1, Math.min(45, need));
+  sb.updatedAt = nowISO();
+  saveState();
+  return s.voiceFile;
+}
+
+/** 生成（或复用）一镜的线上视频片段，返回 s.video */
+async function ensureShotVideo(sb, s, idx, opts = {}) {
+  if (ws.status !== 'granted' || !ws.handle) throw new Error('先连接工作区文件夹（设置 → 工作区）');
+  if (!FSA.isNativeApp) throw new Error('视频成片需要桌面客户端（Windows 版）');
+  const pl = state.settings.gen.pipeline;
+  const providerId = opts.providerId || pickVideoProvider(state, sb);
+  if (!providerId) throw new Error('还没配置线上视频平台（设置 → 视频生成平台 填 Key 并启用）');
+  const prompt = String(s.videoPrompt || '').trim() || compileShot(sb.model, sb, s, idx);
+  if (s.video && s.video.path && s.video.prompt === prompt && s.video.provider === providerId) return s.video;
+  const images = [];
+  try {
+    if (s.frame && s.frame.path) {
+      images.push({ dataUrl: await fileToDataUrl(await FSA.readFileAt(ws.handle, s.frame.path)), role: 'first_frame' });
+    } else if (s.ref && s.ref.path) {
+      images.push({ dataUrl: await fileToDataUrl(await FSA.readFileAt(ws.handle, s.ref.path)), role: 'reference_image' });
+    }
+  } catch (e) { throw new Error('读取参考图失败：' + (e.message || e)); }
+  const r = await generateVideo({
+    state, providerId, prompt, images, duration: Number(s.dur) || 4, aspect: sb.aspect,
+    resolution: pl.resolution, audio: true, onStatus: opts.onStatus, signal: opts.signal, pollMs: 5000,
+  });
+  const label = `${safeName((opts.o && opts.o.no) || '未编号')}_${safeName((opts.t && opts.t.name) || sb.theme || '未命名')}`;
+  const dir = `素材库/视频/${label}`;
+  const fname = `${safeName((opts.t && opts.t.name) || sb.theme || '镜头')}_${s.id.slice(-3)}_${Date.now().toString(36)}.mp4`;
+  const rel = `${dir}/${fname}`;
+  await FSA.writeFileAt(ws.handle, rel, new Blob([r.blob], { type: 'video/mp4' }));
+  let info = { duration: r.duration, hasAudio: true };
+  try { info = await probeMedia(FSA.nativePath(ws.handle, rel), pl.ffmpegPath || ''); } catch (e) {}
+  s.video = {
+    path: rel, provider: providerId, model: videoCfg(state, providerId).model,
+    dur: Math.round((Number(info.duration) || r.duration || 4) * 100) / 100,
+    hasAudio: info.hasAudio !== false, prompt, at: nowISO(),
+  };
+  s.status = '已有视频';
+  sb.updatedAt = nowISO();
+  saveState();
+  return s.video;
+}
+
+async function generateShotImage(view, t, o, sb, s) {
+  if (studio.busyShot[s.id]) return;
+  if (!shotImagePrompt(sb, s)) { toast('先填「画面」或「生图提示词」', true); return; }
+  const adp = adapterById(sb.imageChannel || 'comfyui');
   studio.busyShot[s.id] = true;
   studio.msgs[s.id] = { text: '提交 ' + adp.label + '…', cls: '' };
   paintShotMsg(view, s.id);
   const btn = view.querySelector(`[data-sh-img="${CSS.escape(s.id)}"]`);
   if (btn) btn.disabled = true;
   try {
-    const results = await adp.generate({
-      state, prompt, negative: '水印, 文字变形, 乱码文字, 多余手指, 低清晰度', width, height, count: 1,
-      onStatus: (txt) => { studio.msgs[s.id] = { text: txt, cls: '' }; paintShotMsg(view, s.id); },
-    });
-    const r0 = results && results[0];
-    if (!r0 || !r0.blob) throw new Error('通道没有返回图片');
-    const ext = (r0.ext || 'png').toLowerCase();
-    const type = r0.blob.type || ('image/' + (ext === 'jpg' ? 'jpeg' : ext));
-    const dir = `素材库/分镜/${safeName(o.no || '未编号')}_${safeName(t.name)}`;
-    const fname = `${safeName(t.name)}_${s.id.slice(-3)}_${Date.now().toString(36)}.${ext}`;
-    const rel = `${dir}/${fname}`;
-    await FSA.writeFileAt(ws.handle, rel, r0.blob);
-    const thumb = await FSA.makeThumb(new File([r0.blob], fname, { type }), 480);
-    s.frame = { path: rel, thumb, name: fname };
-    s.status = '已有画面';
+    await ensureShotFrame(t, o, sb, s, (txt) => { studio.msgs[s.id] = { text: txt, cls: '' }; paintShotMsg(view, s.id); });
     studio.busyShot[s.id] = false;
     studio.msgs[s.id] = { text: '已存 素材库/分镜', cls: 'ok' };
-    sb.updatedAt = nowISO();
-    saveState();
     renderStudio(view);
     toast('分镜图已生成');
   } catch (err) {
@@ -1130,6 +1259,348 @@ async function generateShotImage(view, t, o, sb, s) {
     if (btn) btn.disabled = false;
     paintShotMsg(view, s.id);
   }
+}
+
+/* ---------- 成片设置 / 一键成片 ---------- */
+
+const VOICE_LIST = [
+  { id: 'zh-CN-XiaoxiaoNeural', name: '晓晓 · 女声 · 自然亲切' },
+  { id: 'zh-CN-XiaoyiNeural', name: '晓伊 · 女声 · 活泼年轻' },
+  { id: 'zh-CN-YunxiNeural', name: '云希 · 男声 · 年轻清爽' },
+  { id: 'zh-CN-YunjianNeural', name: '云健 · 男声 · 浑厚有力' },
+  { id: 'zh-CN-YunyangNeural', name: '云扬 · 男声 · 专业播报' },
+  { id: 'zh-CN-YunxiaNeural', name: '云夏 · 少年音' },
+  { id: 'zh-CN-liaoning-XiaobeiNeural', name: '晓北 · 女声 · 东北话' },
+  { id: 'zh-CN-shaanxi-XiaoniNeural', name: '晓妮 · 女声 · 陕西话' },
+  { id: 'zh-HK-HiuMaanNeural', name: '曉曼 · 粤语女声' },
+  { id: 'zh-TW-HsiaoChenNeural', name: '曉臻 · 台湾女声' },
+];
+function voiceName(id) { const v = VOICE_LIST.find(x => x.id === id); return v ? v.name : (id || '默认音色'); }
+
+function filmModeLabel(m) {
+  return ({
+    frames: '分镜图 + 运镜（本地免费）',
+    shots: '逐镜 AI 视频（线上 API 计费）',
+    whole: '整片 AI 视频直出（线上 API 计费）',
+  })[m] || m;
+}
+
+/** 本次成片走哪条路：分镜指定 → 全局默认 → 自动（有已启用视频平台就走逐镜视频，否则本地分镜图运镜） */
+function resolveFilmMode(sb, st) {
+  const pl = (st || state).settings.gen.pipeline;
+  const want = sb.videoMode || pl.mode || 'auto';
+  if (want === 'frames' || want === 'shots' || want === 'whole') return want;
+  return pickVideoProvider(st || state, sb) ? 'shots' : 'frames';
+}
+
+/** 由景别/运镜文字推断分镜图运镜方式 */
+function motionFromCamera(camera) {
+  const c = String(camera || '');
+  if (/拉远|拉镜|后拉|后退|zoom\s*out|缩小/i.test(c)) return 'zoom-out';
+  if (/横移|左移|向左|左摇|pan\s*left/i.test(c)) return 'pan-left';
+  if (/横移|右移|向右|右摇|跟拍|跟随|pan\s*right/i.test(c)) return 'pan-right';
+  if (/上摇|上移|仰拍|升起|tilt\s*up/i.test(c)) return 'tilt-up';
+  if (/下摇|下移|俯拍|下降|tilt\s*down/i.test(c)) return 'tilt-down';
+  if (/固定|静止|定机位|不动|still/i.test(c)) return 'still';
+  if (/推近|推进|推镜|zoom\s*in|推/i.test(c)) return 'zoom-in';
+  return 'zoom-in';
+}
+
+function filmCardHtml(f, isFree) {
+  if (!f) return '';
+  const meta = f.meta || {};
+  return `<div class="film-result">
+    <div class="film-thumb">${f.thumb ? `<img src="${esc(f.thumb)}" alt="" />` : '<span class="ph">MP4</span>'}</div>
+    <div class="film-info">
+      <b>${esc(String(f.rel || '').split('/').pop())}</b>
+      <div class="small muted">${Number(f.dur || 0).toFixed(1)} 秒 · ${esc(meta.modeLabel || '')}${meta.provider ? ' · ' + esc(meta.provider) : ''}${f.n ? ' · 已入库 v' + f.n : ''}${meta.aiLabel ? ' · 已标「' + esc(meta.aiLabel) + '」' : ''}</div>
+      <div class="small mono muted" style="margin-top:2px">${esc(f.rel || '')}</div>
+      <div class="row mt8">
+        <button class="btn sm accent" data-film-play="${esc(f.rel)}">播放成片</button>
+        <button class="btn sm" data-film-reveal="${esc(f.rel)}">在文件夹中显示</button>
+        ${isFree || !f.n ? `<button class="btn sm" data-film-work="${esc(f.rel)}">设为作品</button>` : ''}
+      </div>
+    </div>
+  </div>`;
+}
+
+function pipeBoxHtml() {
+  const p = studio.pipeline;
+  if (!p) return '';
+  const cls = p.error ? 'err' : p.running ? 'run' : 'ok';
+  const title = p.running ? '一键成片进行中…' : p.error ? '成片未完成' : '成片已完成';
+  const log = (p.log || []).slice(-4).map(esc).join('<br>');
+  return `<div class="pipe-card ${cls}">
+    <div class="pipe-head">
+      <b>${title}</b>
+      <span class="pipe-label">${esc(p.label || '')}</span>
+      <span style="flex:1"></span>
+      ${p.running ? '<button class="btn sm" data-pipe-cancel="1">取消</button>' : '<button class="btn sm ghost" data-pipe-close="1">收起</button>'}
+    </div>
+    <div class="pipe-bar"><i style="width:${Math.max(2, Math.min(100, p.pct || 0))}%"></i></div>
+    ${p.error ? `<div class="pipe-err">${esc(p.error)}</div>` : ''}
+    ${log ? `<div class="pipe-log">${log}</div>` : ''}
+    ${p.result && !p.running ? filmCardHtml(p.result, p.isFree) : ''}
+  </div>`;
+}
+
+function paintPipe(view) {
+  const el = $('#pipeBox', view);
+  if (el) el.innerHTML = pipeBoxHtml();
+}
+
+/**
+ * 一键成片：分镜 → 分镜图（需要时）→ 配音（需要时）→ 线上视频（可选）→ ffmpeg 合成 → 入库/存素材库
+ */
+async function runOneClick(view, { isFree, t, o, sb }) {
+  if (studio.pipeline && studio.pipeline.running) { toast('正在成片中，请稍候', true); return; }
+  if (!FSA.isNativeApp) { toast('成片合成需要 Windows 桌面客户端（本地 ffmpeg）', true); return; }
+  if (ws.status !== 'granted' || !ws.handle) { toast('先连接工作区文件夹', true); return; }
+  const pl = state.settings.gen.pipeline;
+  const pipe = { running: true, cancelled: false, abort: new AbortController(), pct: 0, label: '准备…', log: [], error: '', result: null, isFree, jobId: '' };
+  studio.pipeline = pipe;
+  const step = (label, pct, log = true) => {
+    pipe.label = label; if (pct !== undefined && pct !== null) pipe.pct = Math.max(pipe.pct, pct);
+    if (log) { pipe.log.push(label); if (pipe.log.length > 30) pipe.log.shift(); }
+    paintPipe(view);
+  };
+  const btn = $('#sbOneClick', view);
+  if (btn) { btn.disabled = true; btn.textContent = '成片生成中…'; }
+  paintPipe(view);
+
+  try {
+    const mode = resolveFilmMode(sb, state);
+    const providerId = mode === 'frames' ? '' : pickVideoProvider(state, sb);
+    if (mode !== 'frames' && !providerId) {
+      throw new Error('还没配置线上视频平台：设置 → 视频生成平台 填好 Key 并勾选启用；或把成片方式改为「分镜图 + 运镜（本地免费）」');
+    }
+    // 0. 没有分镜 → DeepSeek 自动写
+    if (!sb.shots.length) {
+      if (!llmConfigured(state)) throw new Error('还没有分镜：先点「DeepSeek 写分镜」（需在设置填 DeepSeek Key），或点「＋ 加一镜」手写');
+      if (String(sb.theme || '').trim().length < 2) throw new Error('先填「主题 / 产品」，再一键成片');
+      step('DeepSeek 写分镜中…', 2);
+      const r = await writeStoryboard({
+        state,
+        brief: { theme: sb.theme, selling: sb.selling, script: sb.script, style: sb.style, aspect: sb.aspect, duration: sb.duration, shotCount: sb.shotCount },
+        onStatus: (txt) => step(txt, 3, false),
+      });
+      sb.title = r.title || sb.title;
+      sb.script = r.script || sb.script;
+      sb.shots = r.shots;
+      sb.updatedAt = nowISO();
+      saveState();
+    }
+    if (!sb.shots.length) throw new Error('分镜为空，无法成片');
+
+    // 线上视频计费确认（只问一次）
+    if (mode === 'shots' || mode === 'whole') {
+      const def = providerDef(providerId) || {};
+      if (mode === 'whole') {
+        const want = Math.round(sb.shots.reduce((a, s) => a + (Number(s.dur) || 4), 0));
+        if (want > (def.maxDur || 30)) throw new Error(`${def.name || providerId} 整片直出最长 ${def.maxDur || 30} 秒，当前分镜合计 ${want} 秒：请缩短目标时长，或改用「逐镜 AI 视频」/「分镜图 + 运镜」`);
+      }
+      const ok = await confirmModal(
+        mode === 'whole' ? '用线上视频模型整片直出？' : '用线上视频模型逐镜生成？',
+        `将调用 ${def.name || providerId}（${def.vendor || ''}）生成${mode === 'whole' ? ' 1 段整片视频' : ` ${sb.shots.length} 段镜头视频`}，消耗你平台账户额度（按平台计费规则扣费）。本地配音、字幕、合成不产生费用。继续？`,
+        '开始生成'
+      );
+      if (!ok) { studio.pipeline = null; renderStudio(view); return; }
+    }
+
+    const taskLabel = isFree ? { name: sb.theme || sb.title || '未命名' } : t;
+    const orderLabel = isFree ? { no: '自由创作' } : o;
+    const nShots = sb.shots.length;
+    const pctBase = (from, to, i) => from + Math.round(((to - from) * i) / Math.max(1, nShots));
+
+    // 1. 分镜图（逐镜视频 / 分镜图运镜 都需要）
+    if (mode === 'frames' || mode === 'shots') {
+      for (let i = 0; i < nShots; i++) {
+        const s = sb.shots[i];
+        if (s.frame && s.frame.path) { step(`分镜图 ${i + 1}/${nShots} 已有，跳过`, pctBase(4, 35, i + 1), false); continue; }
+        step(`生成分镜图 ${i + 1}/${nShots}…`, pctBase(4, 35, i), false);
+        await ensureShotFrame(taskLabel, orderLabel, sb, s, (txt) => step(`S${i + 1} 分镜图：${txt}`, undefined, false));
+        step(`分镜图 ${i + 1}/${nShots} 完成`, pctBase(4, 35, i + 1));
+      }
+    }
+
+    // 2. 配音（逐镜视频 / 分镜图运镜；整片直出用视频模型原生声音）
+    let usedVoiceEngine = '';
+    if (mode === 'frames' || mode === 'shots') {
+      for (let i = 0; i < nShots; i++) {
+        const s = sb.shots[i];
+        if (!String(s.voice || '').trim()) continue;
+        step(`配音 ${i + 1}/${nShots}…`, pctBase(35, 48, i), false);
+        const vf = await ensureShotVoice(taskLabel, orderLabel, sb, s, { signal: pipe.abort.signal });
+        if (vf && vf.engine === 'sapi') usedVoiceEngine = 'sapi';
+        else if (vf && !usedVoiceEngine) usedVoiceEngine = 'edge';
+        step(`配音 ${i + 1}/${nShots} 完成（${Number(vf.dur || 0).toFixed(1)}s${vf.engine === 'sapi' ? ' · 离线语音' : ''}）`, pctBase(35, 48, i + 1));
+      }
+    }
+
+    // 3. 视频模型
+    let wholeFilm = null;
+    if (mode === 'shots') {
+      const pname = (providerDef(providerId) || {}).name || providerId;
+      for (let i = 0; i < nShots; i++) {
+        const s = sb.shots[i];
+        step(`AI 视频 ${i + 1}/${nShots}（${pname}）…`, pctBase(48, 80, i), false);
+        if (s.video && s.video.path) {
+          const prompt = String(s.videoPrompt || '').trim() || compileShot(sb.model, sb, s, i);
+          if (s.video.prompt === prompt && s.video.provider === providerId) { step(`S${i + 1} 视频已有，跳过`, pctBase(48, 80, i + 1)); continue; }
+        }
+        await ensureShotVideo(sb, s, i, {
+          providerId, t: taskLabel, o: orderLabel, signal: pipe.abort.signal,
+          onStatus: (txt) => step(`S${i + 1} ${txt}`, undefined, false),
+        });
+        step(`S${i + 1} 视频完成`, pctBase(48, 80, i + 1));
+      }
+    } else if (mode === 'whole') {
+      const pname = (providerDef(providerId) || {}).name || providerId;
+      step(`整片 AI 视频生成中（${pname}）…`, 50);
+      const prompt = compileStoryboard(sb.model, sb);
+      const wantDur = Math.round(sb.shots.reduce((a, s) => a + (Number(s.dur) || 4), 0));
+      const r = await generateVideo({
+        state, providerId, prompt, images: [], duration: wantDur, aspect: sb.aspect, resolution: pl.resolution,
+        audio: true, signal: pipe.abort.signal, pollMs: 5000,
+        onStatus: (txt) => step('整片：' + txt, undefined, false),
+      });
+      const dir = `素材库/视频/${safeName(orderLabel.no)}_${safeName(taskLabel.name)}`;
+      const fname = `${safeName(taskLabel.name)}_整片_${Date.now().toString(36)}.mp4`;
+      const rel = `${dir}/${fname}`;
+      await FSA.writeFileAt(ws.handle, rel, new Blob([r.blob], { type: 'video/mp4' }));
+      let info = { duration: r.duration, hasAudio: true };
+      try { info = await probeMedia(FSA.nativePath(ws.handle, rel), pl.ffmpegPath || ''); } catch (e) {}
+      wholeFilm = { path: rel, provider: providerId, dur: Number(info.duration) || r.duration || wantDur, hasAudio: info.hasAudio !== false };
+      step(`整片视频完成（${wholeFilm.dur.toFixed(1)}s）`, 78);
+    }
+
+    // 4. 合成成片
+    step('准备合成（ffmpeg）…', 80);
+    const stamp = (() => {
+      const d = new Date(); const p = (x) => String(x).padStart(2, '0');
+      return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+    })();
+    const verNo = isFree ? 0 : nextVersionNo(t);
+    const relDir = isFree ? '素材库/成片' : `订单交付/${safeName(o.no)}/${safeName(t.name)}/v${verNo}`;
+    const stem = isFree ? `${safeName(sb.theme || sb.title || '自由创作')}_${stamp}` : `${safeName(o.no)}_${safeName(t.name)}_成片_v${verNo}`;
+    const outRel = `${relDir}/${stem}.mp4`;
+    const coverRel = `${relDir}/${stem}_封面.jpg`;
+    const outAbs = FSA.nativePath(ws.handle, outRel);
+    const coverAbs = FSA.nativePath(ws.handle, coverRel);
+    const { width, height } = aspectSize(sb.aspect);
+    const keepAudio = pl.keepNativeAudio !== false;
+    let shotsSpec;
+    if (mode === 'whole') {
+      shotsSpec = sb.shots.map((s) => ({ kind: 'image', path: '', dur: Math.max(0.2, Number(s.dur) || 4), subtitle: s.subtitle || '' }));
+    } else {
+      shotsSpec = sb.shots.map((s) => {
+        const dur = Math.max(0.2, Number(s.dur) || 4);
+        const voicePath = (String(s.voice || '').trim() && s.voiceFile && s.voiceFile.path) ? FSA.nativePath(ws.handle, s.voiceFile.path) : '';
+        const sub = pl.subtitle && pl.subtitle.enabled !== false ? (s.subtitle || '') : '';
+        if (mode === 'shots' && s.video && s.video.path) {
+          return { kind: 'video', path: FSA.nativePath(ws.handle, s.video.path), dur, voicePath, hasAudio: !!s.video.hasAudio, keepAudio, subtitle: sub, motion: 'still' };
+        }
+        if (!s.frame || !s.frame.path) throw new Error('有镜头缺少分镜图，请重新成片');
+        return { kind: 'image', path: FSA.nativePath(ws.handle, s.frame.path), dur, voicePath, subtitle: sub, motion: motionFromCamera(s.camera) };
+      });
+    }
+    const spec = {
+      outPath: outAbs, coverPath: coverAbs, width, height, fps: 30,
+      baseVideo: wholeFilm ? FSA.nativePath(ws.handle, wholeFilm.path) : null,
+      shots: shotsSpec,
+      subtitles: { enabled: pl.subtitle ? pl.subtitle.enabled !== false : true, scale: Number(pl.subtitle && pl.subtitle.scale) || 1, position: (pl.subtitle && pl.subtitle.position) || 'bottom', color: (pl.subtitle && pl.subtitle.color) || 'white' },
+      label: { enabled: pl.aiLabel !== false, text: pl.aiLabelText || '内容由AI生成' },
+      voiceVolume: Number(pl.voiceVolume) || 1,
+      bgm: pl.bgmPath ? { path: pl.bgmPath, volume: Number(pl.bgmVolume) || 0.15 } : null,
+      ffmpegPath: pl.ffmpegPath || '',
+    };
+    const jobId = await startAssemble(spec);
+    pipe.jobId = jobId;
+    step('ffmpeg 合成中…', 82, false);
+    const result = await waitAssemble(jobId, {
+      onProgress: (p, stage) => { pipe.pct = Math.max(pipe.pct, 82 + Math.round(p * 13)); if (stage) pipe.label = stage; paintPipe(view); },
+      shouldStop: () => pipe.cancelled,
+    });
+    step('写入工作区并入库…', 96, false);
+    let thumb = '';
+    try {
+      const cf = await FSA.readFileAt(ws.handle, coverRel);
+      thumb = (await FSA.makeThumb(cf, 480)) || '';
+    } catch (e) { thumb = ''; }
+    const meta = {
+      ai: true, mode, modeLabel: filmModeLabel(mode),
+      provider: mode === 'frames' ? '' : ((providerDef(providerId) || {}).name || providerId),
+      aiLabel: pl.aiLabel !== false ? (pl.aiLabelText || '内容由AI生成') : '',
+      voiceEngine: usedVoiceEngine, shots: nShots,
+    };
+    const film = { rel: outRel, cover: coverRel, thumb, dur: Number(result && result.duration) || 0, at: nowISO(), meta: Object.assign({}, meta) };
+    if (!isFree) {
+      const n = verNo;
+      const files = [{ id: uid('f'), name: `${stem}.mp4`, size: (result && result.size) || 0, type: 'video/mp4', relPath: outRel, thumb, dur: film.dur }];
+      const coverSize = await coverSizeSafe(coverRel);
+      if (coverSize > 0) files.push({ id: uid('f'), name: `${stem}_封面.jpg`, size: coverSize, type: 'image/jpeg', relPath: coverRel, thumb });
+      t.versions.push({ id: uid('v'), n, files, note: `一键成片 · ${meta.modeLabel}`, createdAt: nowISO(), meta });
+      t.currentVersion = t.versions[t.versions.length - 1].id;
+      if (['待开始', '制作中', '改稿中'].includes(t.status)) t.status = '待审稿';
+      film.n = n;
+    }
+    sb.film = film;
+    sb.updatedAt = nowISO();
+    pipe.running = false; pipe.pct = 100; pipe.label = isFree ? '已存 素材库/成片' : `已入库为 v${film.n}`;
+    pipe.log.push(isFree ? `成片已保存：${outRel}` : `成片已入库：v${film.n}（${outRel}）`);
+    pipe.result = film;
+    saveState();
+    renderStudio(view);
+    toast(isFree ? '成片已保存到 素材库/成片' : `一键成片完成，已入库为 v${film.n}`);
+  } catch (err) {
+    const msg = (err && err.message) || String(err);
+    pipe.running = false;
+    pipe.error = pipe.cancelled || /已取消/.test(msg) ? '已取消（已生成的素材会保留，可再次一键成片续跑）' : msg;
+    pipe.label = pipe.cancelled ? '已取消' : '失败';
+    studio.pipeline = pipe;
+    saveState();
+    renderStudio(view);
+    if (!pipe.cancelled) toast('一键成片失败：' + msg, true);
+  }
+}
+
+/** 单镜「生成此镜视频」：缺分镜图先出图，再走线上视频模型 */
+async function generateShotVideoInline(view, { isFree, t, o, sb, s, idx }) {
+  if (studio.busyShot[s.id]) return;
+  if (!FSA.isNativeApp) { toast('视频生成需要 Windows 桌面客户端', true); return; }
+  if (ws.status !== 'granted' || !ws.handle) { toast('先连接工作区文件夹', true); return; }
+  const providerId = pickVideoProvider(state, sb);
+  if (!providerId) { toast('先到 设置 → 视频生成平台 填 Key 并启用', true); return; }
+  const tl = isFree ? { name: sb.theme || sb.title || '未命名' } : t;
+  const ol = isFree ? { no: '自由创作' } : o;
+  studio.busyShot[s.id] = true;
+  studio.msgs[s.id] = { text: '准备生成视频…', cls: '' };
+  paintShotMsg(view, s.id);
+  const btn = view.querySelector(`[data-sh-video="${CSS.escape(s.id)}"]`);
+  if (btn) btn.disabled = true;
+  try {
+    if (!s.frame || !s.frame.path) {
+      studio.msgs[s.id] = { text: '先生成分镜图…', cls: '' }; paintShotMsg(view, s.id);
+      await ensureShotFrame(tl, ol, sb, s, (txt) => { studio.msgs[s.id] = { text: txt, cls: '' }; paintShotMsg(view, s.id); });
+    }
+    const v = await ensureShotVideo(sb, s, idx, {
+      providerId, t: tl, o: ol,
+      onStatus: (txt) => { studio.msgs[s.id] = { text: txt, cls: '' }; paintShotMsg(view, s.id); },
+    });
+    studio.busyShot[s.id] = false;
+    studio.msgs[s.id] = { text: `视频已生成（${Number(v.dur || 0).toFixed(1)}s）`, cls: 'ok' };
+    renderStudio(view);
+    toast('此镜视频已生成');
+  } catch (err) {
+    studio.busyShot[s.id] = false;
+    studio.msgs[s.id] = { text: '视频失败：' + (err.message || err), cls: 'err' };
+    if (btn) btn.disabled = false;
+    paintShotMsg(view, s.id);
+  }
+}
+
+async function coverSizeSafe(rel) {
+  try { const f = await FSA.readFileAt(ws.handle, rel); return f.size || 0; } catch (e) { return 0; }
 }
 
 function renderStudio(view) {
@@ -1175,8 +1646,13 @@ function renderStudio(view) {
   const g = guideOf(guideModel);
   const gm = modelInfo(guideModel);
   const llm = llmCfg(state);
+  const pl = state.settings.gen.pipeline;
+  const resolvedMode = resolveFilmMode(sb, state);
+  const curProvider = pickVideoProvider(state, sb);
+  const readyProvs = VIDEO_PROVIDERS.filter(p => videoReady(state, p.id));
 
   view.innerHTML = `
+    <div id="pipeBox">${pipeBoxHtml()}</div>
     <div class="stack studio">
       <div class="card">
         <div class="spread">
@@ -1203,21 +1679,58 @@ function renderStudio(view) {
           <button class="btn sm" id="sbGoSettings">DeepSeek 设置</button>
           <span class="gen-status" id="sbWriteMsg"></span>
         </div>
-        <p class="hint mt8">DeepSeek 按主题 / 卖点 / 时长 / 镜头数输出分镜（每镜：口播句、字幕、画面、景别运镜、环境声）。之后逐镜改、逐镜出分镜图、再按视频模型官方规范编译提示词。视频模型接口调用下一迭代接入，本版先把提示词做对。</p>
+        <p class="hint mt8">DeepSeek 按主题 / 卖点 / 时长 / 镜头数输出分镜（每镜：口播句、字幕、画面、景别运镜、环境声）。之后逐镜改、逐镜出分镜图、按视频模型官方规范编译提示词，再点「一键成片」自动出片并入库。</p>
+      </div>
+
+      <div class="card section-gap">
+        <div class="spread">
+          <h3 style="margin:0">成片设置 <small>一键成片按这里的设置执行</small></h3>
+          <button class="btn sm" id="sbGoFilmSettings">改配音 / 字幕 / AI 标识 / BGM</button>
+        </div>
+        <div class="form-grid mt12">
+          <div class="field"><label>成片方式</label>
+            <select class="input" id="sbVideoMode">
+              <option value="" ${sb.videoMode === '' ? 'selected' : ''}>自动（有已启用的视频平台就走逐镜视频，否则走到分镜图运镜）→ 当前：${esc(filmModeLabel(resolvedMode))}</option>
+              <option value="frames" ${sb.videoMode === 'frames' ? 'selected' : ''}>分镜图 + 运镜（本地免费，不调用线上视频模型）</option>
+              <option value="shots" ${sb.videoMode === 'shots' ? 'selected' : ''}>逐镜 AI 视频（分镜图作首帧，逐镜调用线上视频模型）</option>
+              <option value="whole" ${sb.videoMode === 'whole' ? 'selected' : ''}>整片 AI 视频直出（一条提示词生成整片，再用 ffmpeg 叠字幕 / 标识）</option>
+            </select>
+          </div>
+          <div class="field"><label>线上视频平台 <span class="hint">（逐镜 / 整片时使用）</span></label>
+            <select class="input" id="sbVideoProvider">
+              <option value="" ${!sb.videoProvider ? 'selected' : ''}>自动（跟随提示词模型 / 第一个已启用平台）${curProvider ? ' → ' + esc((providerDef(curProvider) || {}).name || curProvider) : ' → 未配置'}</option>
+              ${readyProvs.map(p => `<option value="${p.id}" ${sb.videoProvider === p.id ? 'selected' : ''}>${esc(p.name)}（${esc(p.vendor)}）</option>`).join('')}
+            </select>
+          </div>
+          <div class="field full"><label>当前成片参数 <span class="hint">（在 设置 → 成片与配音 里修改）</span></label>
+            <div class="cfg-chips">
+              <span class="chip">配音：${esc(voiceName(pl.voice))}${Number(pl.rate) ? ' · 语速 ' + (Number(pl.rate) > 0 ? '+' : '') + pl.rate + '%' : ''}</span>
+              <span class="chip ${pl.subtitle && pl.subtitle.enabled !== false ? 'ok' : ''}">字幕：${pl.subtitle && pl.subtitle.enabled !== false ? '开' : '关'}</span>
+              <span class="chip ${pl.aiLabel !== false ? 'ok' : ''}">AI 标识：${pl.aiLabel !== false ? '开 · ' + esc(pl.aiLabelText || '内容由AI生成') : '关'}</span>
+              <span class="chip ${pl.bgmPath ? 'ok' : ''}">BGM：${pl.bgmPath ? '已选' : '无'}</span>
+              <span class="chip">视频分辨率：${esc(pl.resolution || '720p')}</span>
+              <span class="chip ${readyProvs.length ? 'ok' : ''}">视频平台：${readyProvs.length ? readyProvs.map(p => esc(p.name)).join(' / ') : '未配置（仅本地成片）'}</span>
+            </div>
+          </div>
+        </div>
+        ${resolvedMode !== 'frames' && !curProvider ? '<p class="hint mt8" style="color:var(--danger)">当前成片方式需要线上视频平台：请到 设置 → 视频生成平台 填 Key 并启用，或把成片方式切到「分镜图 + 运镜」。</p>' : ''}
       </div>
 
       <div class="card section-gap">
         <div class="spread">
           <h3 style="margin:0">分镜表 <small id="sbSum"></small></h3>
           <div class="row">
+            <button class="btn primary" id="sbOneClick" title="分镜 → 分镜图 → 配音 → 视频 → 合成 → 入库，一次跑完">▶ 一键成片</button>
             <button class="btn sm" id="sbAddShot">＋ 加一镜</button>
             <button class="btn sm" id="sbCompileAll">全部按官方格式重编提示词</button>
           </div>
         </div>
         <div class="shot-list mt12">
-          ${sb.shots.length ? sb.shots.map((s, i) => shotCardHtml(sb, s, i)).join('') : `<div class="empty"><b>还没有分镜</b>填好上面的主题 / 卖点，点「DeepSeek 写分镜」自动拆镜；也可以点「＋ 加一镜」手写。</div>`}
+          ${sb.shots.length ? sb.shots.map((s, i) => shotCardHtml(sb, s, i)).join('') : `<div class="empty"><b>还没有分镜</b>填好上面的主题 / 卖点，点「DeepSeek 写分镜」自动拆镜；也可以点「＋ 加一镜」手写。写好分镜直接点右上角「一键成片」。</div>`}
         </div>
       </div>
+
+      ${!studio.pipeline && sb.film ? `<div class="card section-gap"><h3 style="margin:0 0 10px">最近成片</h3>${filmCardHtml(sb.film, isFree)}</div>` : ''}
 
       <div class="card section-gap">
         <div class="spread">
@@ -1280,6 +1793,11 @@ function renderStudio(view) {
   });
   $('#sbGuideModel', view).onchange = (e) => { studio.guideModel = e.target.value; renderStudio(view); };
   $('#sbGoSettings', view).onclick = () => go('settings');
+  const gfs = $('#sbGoFilmSettings', view); if (gfs) gfs.onclick = () => go('settings');
+  const modeSel = $('#sbVideoMode', view);
+  if (modeSel) modeSel.onchange = (e) => { sb.videoMode = e.target.value; sb.updatedAt = nowISO(); saveState(); renderStudio(view); };
+  const provSel = $('#sbVideoProvider', view);
+  if (provSel) provSel.onchange = (e) => { sb.videoProvider = e.target.value; sb.updatedAt = nowISO(); saveState(); renderStudio(view); };
 
   // —— 镜头字段（输入即存） ——
   $$('[data-shot]', view).forEach(card => {
@@ -1304,8 +1822,37 @@ function renderStudio(view) {
     if (fprev) { previewFile(fprev.dataset.framePreview); return; }
     const rprev = e.target.closest('[data-ref-preview]');
     if (rprev) { previewFile(rprev.dataset.refPreview); return; }
+    const vprev = e.target.closest('[data-video-preview]');
+    if (vprev) { previewFile(vprev.dataset.videoPreview); return; }
     const b = e.target.closest('button');
     if (!b) return;
+
+    if (b.dataset.pipeCancel) {
+      const p = studio.pipeline;
+      if (p && p.running) {
+        p.cancelled = true;
+        if (p.jobId) cancelAssemble(p.jobId);
+        try { if (p.abort) p.abort.abort(); } catch (err) {}
+        p.label = '正在取消…';
+        paintPipe(view);
+      }
+      return;
+    }
+    if (b.dataset.pipeClose) { studio.pipeline = null; renderStudio(view); return; }
+    if (b.dataset.filmPlay) { previewFile(b.dataset.filmPlay); return; }
+    if (b.dataset.filmReveal) { FSA.revealAt(ws.handle, b.dataset.filmReveal); return; }
+    if (b.dataset.filmWork) {
+      const rel = b.dataset.filmWork;
+      const f = (studio.pipeline && studio.pipeline.result && studio.pipeline.result.rel === rel) ? studio.pipeline.result : (sb.film && sb.film.rel === rel ? sb.film : null);
+      if (!f) return;
+      state.works.unshift({ id: uid('w'), title: sb.theme || sb.title || '成片作品', scene: '', category: '', cover: f.thumb || '', note: '生成台一键成片', source: 'bench', relPath: f.rel, createdAt: nowISO() });
+      saveState(); toast('已设为作品（能力与作品 页可查看）');
+      return;
+    }
+    if (b.id === 'sbOneClick') {
+      await runOneClick(view, { isFree, t, o, sb });
+      return;
+    }
 
     if (b.id === 'sbDelFree') {
       const ok = await confirmModal('删除自由分镜', `删除「${sb.theme || sb.title || '未命名'}」（${sb.shots.length} 镜）？删除后不可恢复。`, '删除', true);
@@ -1382,11 +1929,28 @@ function renderStudio(view) {
       sb.updatedAt = nowISO(); saveState(); renderStudio(view);
       return;
     }
-    const id = b.dataset.shImg || b.dataset.shPick || b.dataset.shUnref || b.dataset.shCompile || b.dataset.shPolish || b.dataset.shCopy;
+    const id = b.dataset.shImg || b.dataset.shPick || b.dataset.shUnref || b.dataset.shCompile || b.dataset.shPolish || b.dataset.shCopy || b.dataset.shVideo || b.dataset.shVoice;
     if (!id) return;
     const idx = sb.shots.findIndex(x => x.id === id);
     const s = idx >= 0 ? sb.shots[idx] : null;
     if (!s) return;
+
+    if (b.dataset.shVoice) {
+      try {
+        if (!s.voiceFile || !s.voiceFile.path) { toast('这一镜还没配音', true); return; }
+        const f = await FSA.readFileAt(ws.handle, s.voiceFile.path);
+        const url = URL.createObjectURL(f);
+        const a = new Audio(url);
+        a.onended = () => URL.revokeObjectURL(url);
+        await a.play();
+        toast(`播放配音（${Number(s.voiceFile.dur || 0).toFixed(1)}s）`);
+      } catch (err) { toast('播放失败：' + (err.message || err), true); }
+      return;
+    }
+    if (b.dataset.shVideo) {
+      await generateShotVideoInline(view, { isFree, t, o, sb, s, idx });
+      return;
+    }
 
     if (b.dataset.shImg) {
       await generateShotImage(view, isFree ? { name: sb.theme || sb.title || '未命名' } : t, isFree ? { no: '自由创作' } : o, sb, s);
@@ -1900,11 +2464,53 @@ function openWorkModal(w) {
 
 /* ============================== 设置 ============================== */
 
+/** 环境自检：工作区、运行方式、ffmpeg、配音、DeepSeek、视频平台、ComfyUI */
+async function runSelfCheck(view, sel = '#scBox', ffmpegPathOverride) {
+  const box = $(sel, view);
+  if (!box) return;
+  const rows = [];
+  const paintSc = () => {
+    box.innerHTML = rows.map(r => `<div class="sc-row ${r.ok === true ? 'ok' : r.ok === false ? 'err' : 'wait'}"><span class="sc-ico">${r.ok === true ? '✓' : r.ok === false ? '✗' : '…'}</span><b>${esc(r.label)}</b><span class="hint">${esc(r.detail || '')}</span></div>`).join('');
+  };
+  rows.push({ ok: ws.status === 'granted', label: '工作区', detail: ws.status === 'granted' ? '已连接：' + wsLabel() : '未连接：到「设置 → 工作区」选择文件夹（成片与素材都写进这里）' });
+  rows.push({ ok: FSA.isNativeApp ? true : false, label: '运行方式', detail: FSA.isNativeApp ? 'Windows 桌面客户端（本地成片合成可用）' : '当前是浏览器网页版：可写分镜 / 出图，成片合成需桌面客户端' });
+  rows.push({ ok: null, label: 'ffmpeg / 配音服务', detail: '检测中…' });
+  paintSc();
+  const pl = state.settings.gen.pipeline;
+  let st = null;
+  try {
+    const fp = ffmpegPathOverride !== undefined ? ffmpegPathOverride : (pl.ffmpegPath || '');
+    st = await getMediaStatus(fp);
+    const f = st.ffmpeg || {};
+    if (f.ok) {
+      const hasSub = f.filters && (f.filters.ass || f.filters.subtitles);
+      const hasEnc = f.encoders && f.encoders.libx264 && f.encoders.aac;
+      rows[2] = { ok: !!(hasSub && hasEnc), label: 'ffmpeg', detail: `可用（${f.version}）· ${f.ffmpeg}${hasSub ? '' : ' · 缺少字幕滤镜 libass，请换 full build'}${hasEnc ? '' : ' · 缺少 libx264 / aac 编码器'}` };
+    } else {
+      rows[2] = { ok: false, label: 'ffmpeg', detail: (f.error || '未找到 ffmpeg') };
+    }
+    rows.push({ ok: true, label: '配音', detail: 'Edge 在线朗读（免费，无需 Key）' + (st.tts && st.tts.sapi ? '；失败时自动退 Windows 离线语音' : '；当前系统无离线语音兜底') });
+  } catch (e) {
+    rows[2] = { ok: false, label: 'ffmpeg / 配音服务', detail: '本地媒体服务不可用：' + (e.message || e) };
+  }
+  rows.push({ ok: llmConfigured(state), label: 'DeepSeek', detail: llmConfigured(state) ? '已配置：' + llmCfg(state).model + '（写分镜 / 优化提示词）' : '未填 Key：仍可手写分镜；自动写分镜需先填（设置 → 生成模型）' });
+  const rp = readyProviders(state);
+  rows.push({ ok: rp.length ? true : null, label: '线上视频平台', detail: rp.length ? '已启用：' + rp.map(id => (providerDef(id) || {}).name || id).join('、') : '未配置：可用「分镜图 + 运镜」本地免费成片；要 AI 视频再到「视频生成平台」填 Key' });
+  const ci = rows.length;
+  rows.push({ ok: null, label: 'ComfyUI（本机出图）', detail: '检测中…' });
+  paintSc();
+  try { await comfy.health(); rows[ci] = { ok: true, label: 'ComfyUI（本机出图）', detail: '已连通 127.0.0.1:3198' }; }
+  catch (e) { rows[ci] = { ok: null, label: 'ComfyUI（本机出图）', detail: '未连通（先启动 ComfyUI；或在 设置 → 云端 API 通道 启用云端出图）' }; }
+  paintSc();
+}
+
 function renderSettings(view) {
   const comfyCfg = state.settings.comfy;
   const apiCfg = state.settings.api;
   const genCfg = state.settings.gen;
   const llmCfgNow = genCfg.llm;
+  const pl = genCfg.pipeline || {};
+  const subCfg = pl.subtitle || { enabled: true, scale: 1, position: 'bottom', color: 'white' };
   view.innerHTML = `
     <div class="stack">
       <div class="card">
@@ -1974,6 +2580,87 @@ function renderSettings(view) {
         <p class="hint mt8">按平台文档填地址 / 请求头 / 请求体模板；结果字段路径指向返回 JSON 里图片 URL 或 base64 的数组（如 data.images）。请求经本地 /api/proxy 发出，避开浏览器 CORS。启用保存后，任务抽屉的「输出通道」才会出现「云端 API」。</p>
       </div>
 
+      <div class="card" id="cardFilm">
+        <h3>成片与配音 <small>本地免费：Edge 朗读 / Windows 离线语音 + ffmpeg 合成；字幕、AI 标识自动烧进成片</small></h3>
+        <div class="form-grid">
+          <div class="field"><label>默认成片方式</label>
+            <select class="input" id="plMode">
+              <option value="auto" ${pl.mode === 'auto' ? 'selected' : ''}>自动（有已启用的视频平台 → 逐镜 AI 视频；否则 → 分镜图 + 运镜）</option>
+              <option value="frames" ${pl.mode === 'frames' ? 'selected' : ''}>分镜图 + 运镜（本地免费）</option>
+              <option value="shots" ${pl.mode === 'shots' ? 'selected' : ''}>逐镜 AI 视频（线上 API 计费）</option>
+              <option value="whole" ${pl.mode === 'whole' ? 'selected' : ''}>整片 AI 视频直出（线上 API 计费）</option>
+            </select>
+          </div>
+          <div class="field"><label>口播音色 <span class="hint">（Edge 在线朗读，免费）</span></label>
+            <select class="input" id="plVoice">${VOICE_LIST.map(v => `<option value="${v.id}" ${pl.voice === v.id ? 'selected' : ''}>${esc(v.name)}</option>`).join('')}</select>
+          </div>
+          <div class="field"><label>语速（%，-50 ~ +100）</label><input class="input" id="plRate" type="number" min="-50" max="100" step="5" value="${Number(pl.rate) || 0}" /></div>
+          <div class="field"><label>配音引擎</label>
+            <select class="input" id="plTtsEngine">
+              <option value="auto" ${pl.ttsEngine === 'auto' ? 'selected' : ''}>自动（先 Edge 在线，失败自动退 Windows 离线语音）</option>
+              <option value="edge" ${pl.ttsEngine === 'edge' ? 'selected' : ''}>只用 Edge 在线朗读（音质好）</option>
+              <option value="sapi" ${pl.ttsEngine === 'sapi' ? 'selected' : ''}>只用 Windows 离线语音（断网也能用）</option>
+            </select>
+          </div>
+          <div class="field"><label>视频分辨率 <span class="hint">（线上视频模型输出）</span></label>
+            <select class="input" id="plRes">
+              <option value="480p" ${pl.resolution === '480p' ? 'selected' : ''}>480p（最快最省）</option>
+              <option value="720p" ${pl.resolution === '720p' ? 'selected' : ''}>720p</option>
+              <option value="1080p" ${pl.resolution === '1080p' ? 'selected' : ''}>1080p</option>
+            </select>
+          </div>
+          <div class="field"><label>字幕</label>
+            <label class="row" style="cursor:pointer"><input type="checkbox" id="plSubOn" ${subCfg.enabled !== false ? 'checked' : ''}/> <span>把每镜「字幕」烧进画面</span></label>
+          </div>
+          <div class="field"><label>字幕字号</label><select class="input" id="plSubScale"><option value="0.85" ${Number(subCfg.scale) === 0.85 ? 'selected' : ''}>小</option><option value="1" ${Number(subCfg.scale) === 1 || !subCfg.scale ? 'selected' : ''}>标准</option><option value="1.2" ${Number(subCfg.scale) === 1.2 ? 'selected' : ''}>大</option></select></div>
+          <div class="field"><label>字幕位置</label><select class="input" id="plSubPos"><option value="bottom" ${subCfg.position === 'bottom' ? 'selected' : ''}>底部（推荐，避开平台按钮）</option><option value="middle" ${subCfg.position === 'middle' ? 'selected' : ''}>居中</option><option value="top" ${subCfg.position === 'top' ? 'selected' : ''}>顶部</option></select></div>
+          <div class="field"><label>字幕颜色</label><select class="input" id="plSubColor"><option value="white" ${subCfg.color !== 'yellow' ? 'selected' : ''}>白色描边</option><option value="yellow" ${subCfg.color === 'yellow' ? 'selected' : ''}>黄色描边</option></select></div>
+          <div class="field"><label>AI 生成标识 <span class="hint">（合规：默认开启）</span></label>
+            <label class="row" style="cursor:pointer"><input type="checkbox" id="plAiLabel" ${pl.aiLabel !== false ? 'checked' : ''}/> <span>在成片角落标注 AI 生成</span></label>
+          </div>
+          <div class="field"><label>标识文字</label><input class="input" id="plAiLabelText" value="${esc(pl.aiLabelText || '内容由AI生成')}" /></div>
+          <div class="field full"><label>背景音乐 BGM <span class="hint">（可选；本地音频文件，混进成片并自动淡出）</span></label>
+            <div class="row"><input class="input" id="plBgmPath" style="flex:1" placeholder="未选择" value="${esc(pl.bgmPath || '')}" /><button class="btn sm" id="plBgmPick">选择音频…</button><button class="btn sm ghost" id="plBgmClear">清除</button></div>
+          </div>
+          <div class="field"><label>BGM 音量（0–1）</label><input class="input" id="plBgmVol" type="number" min="0" max="1" step="0.05" value="${pl.bgmVolume ?? 0.15}" /></div>
+          <div class="field"><label>ffmpeg 路径 <span class="hint">（留空自动查找；可填 ffmpeg.exe 或所在文件夹）</span></label>
+            <div class="row"><input class="input" id="plFfmpeg" style="flex:1" placeholder="自动查找 PATH / 常见目录" value="${esc(pl.ffmpegPath || '')}" /><button class="btn sm" id="plFfmpegPick">选择…</button></div>
+          </div>
+        </div>
+        <div class="row mt8">
+          <button class="btn primary" id="plSave">保存成片设置</button>
+          <button class="btn" id="plCheck">检测 ffmpeg / 配音</button>
+          <button class="btn sm" id="plVoiceTest">试听配音</button>
+          <span class="gen-status" id="plMsg"></span>
+        </div>
+        <div id="plMediaBox" class="selfcheck mt8"></div>
+        <p class="hint mt8">配音默认走 Edge 在线朗读（免费、无需 Key，仅合成时联网）；断网或服务不可用时自动退回 Windows 离线语音。成片合成用本机 ffmpeg（免费开源，需自行安装，推荐 gyan.dev 的 full build；不随程序捆绑）。</p>
+      </div>
+
+      <div class="card" id="cardVideoApi">
+        <h3>视频生成平台 <small>线上视频模型：按平台计费，用你自己的 Key（只存本机）；不填也能用本地「分镜图 + 运镜」成片</small></h3>
+        <div class="stack">
+          ${VIDEO_PROVIDERS.map(p => {
+            const c = videoCfg(state, p.id);
+            return `
+          <div class="video-plat" data-plat="${p.id}">
+            <div class="spread">
+              <div><b>${esc(p.name)}</b> <span class="hint">${esc(p.vendor || '')} · ${p.minDur}–${p.maxDur} 秒 · ${esc(p.resolutions.join(' / '))}${p.hasNativeAudio ? ' · 原生声音' : ''}</span></div>
+              <label class="row" style="cursor:pointer"><input type="checkbox" data-pf="enabled" ${c.enabled ? 'checked' : ''}/> <span>启用</span></label>
+            </div>
+            <div class="form-grid mt8">
+              <div class="field"><label>API Key（只存本机）</label><input class="input" type="password" autocomplete="off" data-pf="apiKey" placeholder="平台 API Key" value="${esc(c.apiKey)}" /></div>
+              <div class="field"><label>接口地址</label><input class="input" data-pf="baseUrl" placeholder="https://…" value="${esc(c.baseUrl)}" /></div>
+              <div class="field"><label>模型 ID / 接入点</label><input class="input" data-pf="model" value="${esc(c.model)}" /></div>
+              <div class="field"><label>接口风格</label><select class="input" data-pf="apiStyle">${API_STYLES.map(s => `<option value="${s.v}" ${c.apiStyle === s.v ? 'selected' : ''}>${esc(s.label)}</option>`).join('')}</select></div>
+            </div>
+            <div class="row mt8" style="flex-wrap:wrap"><span class="hint" style="flex:1;min-width:240px">${esc(p.note)}</span>${p.docUrl ? `<a href="${esc(p.docUrl)}" target="_blank" rel="noreferrer" data-ext="${esc(p.docUrl)}">官方文档</a>` : ''}<button class="btn sm" data-plat-test="${p.id}">校验配置</button><span class="gen-status" data-plat-msg="${p.id}"></span></div>
+          </div>`;
+          }).join('')}
+        </div>
+        <div class="row mt8"><button class="btn primary" id="plSaveVideo">保存视频平台配置</button><span class="hint">Key 只保存在本机工作台数据；提交生成任务时经本地代理发往你填写的平台地址。</span></div>
+      </div>
+
       <div class="card">
         <h3>生成模型 <small>DeepSeek 写分镜 / 优化提示词 · 视频模型提示词规范</small></h3>
         <div class="form-grid">
@@ -1992,6 +2679,12 @@ function renderSettings(view) {
           <tbody>${VIDEO_MODELS.map(m => `<tr><td class="nowrap"><b>${esc(m.name)}</b></td><td class="nowrap">${esc(m.vendor || '—')}</td><td>${esc(m.brief)}</td><td class="nowrap">${m.official ? '官方规范已录入' : '通用分镜（官方文档待录入）'}</td></tr>`).join('')}</tbody>
         </table>
         <p class="hint mt8">DeepSeek 负责在「生成台」写分镜、按所选视频模型的官方规范优化提示词。视频模型（HappyWan / MAGI-2 / Muse / Seedance 2.6）本版做提示词规范与编译；各平台接口调用下一迭代接入，届时在这里填平台 Key。请求经本地 /api/proxy 发出，Key 只存本机工作台数据、不写进代码。</p>
+      </div>
+
+      <div class="card">
+        <h3>环境自检 <small>换电脑 / 首次使用先跑一遍</small></h3>
+        <div class="row"><button class="btn accent" id="scRun">一键自检</button><span class="hint">检查：工作区 · ffmpeg · 配音 · DeepSeek · 视频平台 · ComfyUI</span></div>
+        <div id="scBox" class="selfcheck mt8"></div>
       </div>
 
       <div class="card">
@@ -2109,6 +2802,85 @@ function renderSettings(view) {
       llmMsg.textContent = (e && e.message) || String(e); llmMsg.className = 'gen-status err';
     }
   };
+
+  // 成片与配音（本地免费管线）
+  const plMsg = $('#plMsg', view);
+  const setPlMsg = (t, cls = '') => { if (plMsg) { plMsg.textContent = t; plMsg.className = 'gen-status ' + cls; } };
+  const readPlForm = () => {
+    const num = (sel, def, min, max) => { const v = Number($(sel, view).value); return isFinite(v) ? Math.max(min, Math.min(max, v)) : def; };
+    return {
+      mode: $('#plMode', view).value,
+      voice: $('#plVoice', view).value,
+      rate: Math.round(num('#plRate', 0, -50, 100)),
+      ttsEngine: $('#plTtsEngine', view).value,
+      resolution: $('#plRes', view).value,
+      subtitle: { enabled: $('#plSubOn', view).checked, scale: num('#plSubScale', 1, 0.6, 2), position: $('#plSubPos', view).value, color: $('#plSubColor', view).value },
+      aiLabel: $('#plAiLabel', view).checked,
+      aiLabelText: ($('#plAiLabelText', view).value.trim() || '内容由AI生成'),
+      bgmPath: $('#plBgmPath', view).value.trim(),
+      bgmVolume: num('#plBgmVol', 0.15, 0, 1),
+      ffmpegPath: $('#plFfmpeg', view).value.trim(),
+    };
+  };
+  const savePl = () => { Object.assign(pl, readPlForm()); saveState(); };
+  $('#plBgmPick', view).onclick = async () => {
+    try {
+      const f = await FSA.pickAbsFile({ title: '选择背景音乐（mp3 / wav / m4a）', filters: [{ name: '音频', extensions: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac'] }] });
+      if (f) { $('#plBgmPath', view).value = f; setPlMsg('已选择 BGM，记得点「保存成片设置」'); }
+    } catch (e) { setPlMsg(e.message || String(e), 'err'); }
+  };
+  $('#plBgmClear', view).onclick = () => { $('#plBgmPath', view).value = ''; setPlMsg('已清除 BGM（记得保存）'); };
+  $('#plFfmpegPick', view).onclick = async () => {
+    try {
+      const f = await FSA.pickAbsFile({ title: '选择 ffmpeg.exe', filters: [{ name: 'ffmpeg', extensions: ['exe'] }] });
+      if (f) { $('#plFfmpeg', view).value = f; setPlMsg('已选择 ffmpeg，记得点「保存成片设置」'); }
+    } catch (e) { setPlMsg(e.message || String(e), 'err'); }
+  };
+  $('#plSave', view).onclick = () => { savePl(); render(); toast('成片设置已保存'); };
+  $('#plCheck', view).onclick = async () => {
+    savePl(); setPlMsg('检测中…');
+    await runSelfCheck(view, '#plMediaBox', pl.ffmpegPath || '');
+    setPlMsg('检测完成', 'ok');
+  };
+  $('#plVoiceTest', view).onclick = async () => {
+    const f = readPlForm(); savePl();
+    setPlMsg('合成试听音频…');
+    try {
+      const r = await ttsGenerate({ text: '大家好，这是一条配音试听，成片时会自动按分镜配音。', voice: f.voice, rate: f.rate, engine: f.ttsEngine });
+      const url = URL.createObjectURL(r.blob);
+      const a = new Audio(url);
+      a.onended = () => URL.revokeObjectURL(url);
+      await a.play();
+      setPlMsg(r.engine === 'sapi' ? ('离线语音播放中' + (r.fallback ? '（在线失败：' + r.fallback + '）' : '')) : ('在线配音播放中（' + r.voice + '）'), 'ok');
+    } catch (e) { setPlMsg('试听失败：' + (e.message || e), 'err'); }
+  };
+
+  // 视频生成平台（用户自己的 Key）
+  const readVideoPlats = () => {
+    $$('.video-plat', view).forEach(el => {
+      const id = el.dataset.plat;
+      if (!state.settings.gen.video[id]) state.settings.gen.video[id] = {};
+      const obj = state.settings.gen.video[id];
+      $$('[data-pf]', el).forEach(inp => { obj[inp.dataset.pf] = inp.type === 'checkbox' ? inp.checked : inp.value.trim(); });
+    });
+  };
+  $('#plSaveVideo', view).onclick = () => { readVideoPlats(); saveState(); render(); toast('视频平台配置已保存'); };
+  $$('[data-plat-test]', view).forEach(btn => {
+    btn.onclick = () => {
+      readVideoPlats();
+      const id = btn.dataset.platTest;
+      const errs = validateVideoConfig(state, id);
+      const m = $(`[data-plat-msg="${id}"]`, view);
+      if (!m) return;
+      if (errs.length) { m.textContent = '待补：' + errs.join('；'); m.className = 'gen-status'; }
+      else { m.textContent = '配置格式完整；真实连通性在生成任务提交时由平台验证'; m.className = 'gen-status ok'; }
+    };
+  });
+
+  // 环境自检
+  const scRun = $('#scRun', view);
+  if (scRun) scRun.onclick = () => { savePl(); runSelfCheck(view, '#scBox'); };
+  $$('a[data-ext]', view).forEach(a => a.addEventListener('click', (e) => { e.preventDefault(); openExternalUrl(a.dataset.ext); }));
 
   // 应用更新
   const upMsg = $('#stUpdateMsg', view);

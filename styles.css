@@ -614,3 +614,49 @@ pre.box {
   .side-foot { display: none; }
   .topbar, .view, #banner { padding-left: 16px; padding-right: 16px; }
 }
+
+/* ===== v1.4.0 成片管线：进度条 / 成片结果 / 镜头资产 / 平台配置 / 自检 ===== */
+#pipeBox:empty { display: none; }
+#pipeBox { margin-bottom: 14px; }
+.pipe-card { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--accent); border-radius: var(--radius); box-shadow: var(--shadow); padding: 14px 16px; }
+.pipe-card.ok { border-left-color: var(--ok); }
+.pipe-card.err { border-left-color: var(--danger); }
+.pipe-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pipe-label { color: var(--ink-2); font-size: 13px; }
+.pipe-bar { height: 8px; background: #efe7d8; border-radius: 5px; overflow: hidden; margin: 10px 0 6px; }
+.pipe-bar i { display: block; height: 100%; background: var(--accent); border-radius: 5px; transition: width .25s linear; }
+.pipe-card.ok .pipe-bar i { background: var(--ok); }
+.pipe-card.err .pipe-bar i { background: var(--danger); }
+.pipe-log { font-size: 12px; color: var(--muted); line-height: 1.7; margin-top: 4px; }
+.pipe-err { font-size: 12.5px; color: var(--danger); background: #fbeeea; border: 1px solid #f0cfc5; border-radius: 7px; padding: 8px 10px; margin-top: 8px; word-break: break-word; }
+.film-result { display: flex; gap: 14px; align-items: center; margin-top: 12px; padding-top: 12px; border-top: 1px dashed var(--line-strong); }
+.film-thumb { width: 96px; height: 128px; flex: none; border-radius: 8px; overflow: hidden; background: #1f1b16; display: flex; align-items: center; justify-content: center; }
+.film-thumb img { width: 100%; height: 100%; object-fit: cover; }
+.film-thumb .ph { color: #cdbfa8; font-size: 12px; letter-spacing: 1px; }
+.film-info { min-width: 0; }
+.film-info .mono { word-break: break-all; }
+.shot-assets { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--line); }
+.chip { display: inline-flex; align-items: center; gap: 4px; font-size: 12px; line-height: 1.4; padding: 2px 8px; border-radius: 999px; background: #efe9dc; color: var(--ink-2); border: 1px solid transparent; white-space: nowrap; }
+.chip.ok { background: #e6f2ea; color: var(--ok); border-color: #c5e0cf; }
+.cfg-chips { display: flex; flex-wrap: wrap; gap: 6px; padding: 4px 0; }
+.video-plat { border: 1px solid var(--line); border-radius: 9px; padding: 12px 14px; background: var(--paper-2); }
+.video-plat + .video-plat { margin-top: 10px; }
+.video-plat .form-grid { margin-top: 4px; }
+.selfcheck { display: flex; flex-direction: column; gap: 6px; }
+.sc-row { display: flex; align-items: baseline; gap: 8px; font-size: 13px; padding: 6px 10px; border-radius: 7px; background: var(--paper-2); border: 1px solid var(--line); }
+.sc-row b { white-space: nowrap; }
+.sc-row .hint { word-break: break-word; }
+.sc-ico { width: 16px; text-align: center; font-weight: 700; }
+.sc-row.ok .sc-ico { color: var(--ok); }
+.sc-row.err .sc-ico { color: var(--danger); }
+.sc-row.wait .sc-ico { color: var(--muted); }
+
+/* v1.4.0 总览：一键成片入口条 */
+.ov-film { display: flex; align-items: center; gap: 14px; justify-content: space-between; flex-wrap: wrap;
+  padding: 14px 18px; margin-bottom: 14px; border-radius: 12px;
+  background: linear-gradient(120deg, var(--paper, #fff) 0%, var(--paper-2, #f7f4ee) 100%);
+  border: 1px solid var(--line); box-shadow: 0 1px 0 rgba(0,0,0,.02); }
+.ov-film > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.ov-film b { font-family: var(--serif); font-size: 18px; letter-spacing: .01em; }
+.ov-film span { font-size: 13px; color: var(--muted); }
+.ov-film .btn { white-space: nowrap; }

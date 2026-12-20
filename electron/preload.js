@@ -10,6 +10,13 @@ contextBridge.exposeInMainWorld('wbNative', {
   readFile: (root, relPath) => ipcRenderer.invoke('wb:readFile', root, relPath),
   scanInbox: (root) => ipcRenderer.invoke('wb:scanInbox', root),
   copyInbox: (root, srcRel, relDir, targetName) => ipcRenderer.invoke('wb:copyInbox', root, srcRel, relDir, targetName),
+  resolvePath: (root, relPath) => {
+    const r = ipcRenderer.sendSync('wb:resolveSync', root, relPath);
+    if (r && r.ok) return r.path;
+    throw new Error((r && r.error) || '路径解析失败');
+  },
+  pickFile: (opts) => ipcRenderer.invoke('wb:pickFile', opts || {}),
+  reveal: (root, relPath, absPath) => ipcRenderer.invoke('wb:reveal', root, relPath, absPath),
 
   // 应用更新
   getVersion: () => ipcRenderer.invoke('wb:getVersion'),

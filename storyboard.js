@@ -38,6 +38,8 @@ export function newShot(patch = {}) {
     ref: null,
     refNote: '',
     frame: null,
+    voiceFile: null, // { path, dur, voice, rate, text, ext, engine } 后期配音
+    video: null,     // { path, provider, model, dur, hasAudio, prompt, at } 视频模型片段
     status: '',
   }, patch);
 }
@@ -56,6 +58,8 @@ export function newStoryboard(task, order) {
     shotCount: 6,
     model: 'happywan',
     imageChannel: '',
+    videoMode: '',       // '' = 自动（已配置视频平台→逐镜视频，否则分镜图运镜）| frames | shots | whole
+    videoProvider: '',   // '' = 跟随提示词模型 / 第一个已配置平台
     exclusions: DEFAULT_EXCLUSIONS,
     shots: [],
     createdAt: nowISO(),
@@ -70,6 +74,8 @@ export function normalizeStoryboard(sb, task, order) {
   for (const k of ['id', 'title', 'theme', 'selling', 'script', 'style', 'aspect', 'model', 'imageChannel', 'exclusions', 'duration', 'shotCount']) {
     if (sb[k] === undefined || sb[k] === null) sb[k] = d[k];
   }
+  if (sb.videoMode === undefined || sb.videoMode === null) sb.videoMode = '';
+  if (sb.videoProvider === undefined || sb.videoProvider === null) sb.videoProvider = '';
   if (!Array.isArray(sb.shots)) sb.shots = [];
   sb.shots = sb.shots.map(s => Object.assign(newShot(), s || {}));
   return sb;

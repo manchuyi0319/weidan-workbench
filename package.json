@@ -1,8 +1,8 @@
 {
   "name": "weidan-workbench",
   "productName": "微单工坊",
-  "version": "1.3.2",
-  "description": "微单工坊 · 本地优先的个人创作工作台（桌面端，支持应用内自动更新）",
+  "version": "1.4.0",
+  "description": "微单工坊 · 本地优先的个人创作工作台（桌面端，一键成片，支持应用内自动更新）",
   "private": true,
   "license": "MIT",
   "repository": {
@@ -13,7 +13,10 @@
   "scripts": {
     "start": "electron .",
     "dist": "node scripts/build.mjs",
-    "release": "node scripts/release.mjs"
+    "release": "node scripts/release.mjs",
+    "test:media": "node scripts/test-media.mjs",
+    "test:video": "node scripts/test-video-api.mjs",
+    "test:e2e": "node scripts/e2e-oneclick.mjs"
   },
   "devDependencies": {
     "@electron/packager": "^20.3.1",
