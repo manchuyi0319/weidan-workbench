@@ -100,6 +100,9 @@
 - 工作流模板 `workflows/moss-t2i.json`，节点约定：`3` 正向提示词 / `6` 负向提示词 / `5` KSampler（seed、steps）/ `7` 宽高与张数 / `10` 保存前缀 / `12` LoRA 强度（0 = 不用 LoRA）
 - 换工作流时保持上述节点编号即可，否则改 `adapters/comfyui.js` 的 `submit()`
 
+- 桌面端内嵌服务固定用本机端口 **17321**（`electron/main.js` 的 `APP_PORT`，环境变量 `WB_PORT` 可改）：localStorage / IndexedDB 按端口隔离，端口固定后 DeepSeek Key、工作区路径、订单、自由分镜才能跨重启保留。若 17321 被占用，应用会弹窗提示，不会悄悄换端口导致数据"消失"。
+- 网页模式（`node server.js`）仍是 5173，和桌面端是两套独立浏览器存储：网页模式里的数据要进桌面端，请用「导出数据 JSON → 导入数据 JSON」或连同一个工作区文件夹。
+
 ## 本地开发
 
 需要 Node.js 20+ 与 npm。国内网络可先设镜像：`npm config set registry https://registry.npmmirror.com`。

@@ -1,5 +1,5 @@
 // electron/main.js —— 微单工坊 桌面端主进程
-// 内嵌静态服务（随机本机端口）→ BrowserWindow 加载；工作区读写走原生 fs（经 preload 暴露）
+// 内嵌静态服务（固定本机端口 17321，保证 localStorage / IndexedDB 跨重启保留）→ BrowserWindow 加载；工作区读写走原生 fs（经 preload 暴露）
 // 更新替换模式：--apply-update=<manifest> 启动的是临时目录里的新版本，只负责替换安装目录并重启
 const { app, BrowserWindow, dialog, ipcMain, shell, Menu } = require('electron');
 const path = require('path');
@@ -18,11 +18,17 @@ let httpServer = null;
 let serverUrl = '';
 let shortcutNotice = '';
 
+// 固定本机端口：localStorage / IndexedDB 按「协议 + 主机 + 端口」隔离存储。
+// 之前每次启动随机端口 → 每次重启/更新后本地数据（DeepSeek Key、工作区路径、未写回工作区的订单/自由分镜）全部丢失。
+const APP_PORT = Number(process.env.WB_PORT || 17321);
+
 if (applyManifest) {
   // 不抢单实例锁，也换到独立用户数据目录，避免和正常实例/用户数据互相干扰
   app.setPath('userData', path.join(os.tmpdir(), 'weidan-update', 'apply-profile'));
   app.whenReady().then(() => updater.runApplyUpdate(applyManifest));
 } else {
+  // 测试用：WB_USER_DATA 指向临时目录（不影响正式用户数据，也独立单实例锁）
+  if (process.env.WB_USER_DATA) app.setPath('userData', path.resolve(process.env.WB_USER_DATA));
   // 单实例：再次双击只唤起已有窗口
   const gotLock = app.requestSingleInstanceLock();
   if (!gotLock) {
@@ -280,11 +286,14 @@ if (!applyManifest) {
       if (sc && sc.ok && !sc.skipped && sc.path) shortcutNotice = sc.path;
     } catch (e) { /* 创建快捷方式失败不影响启动 */ }
     try {
-      const started = await startServer({ port: 0 });
+      const started = await startServer({ port: APP_PORT, host: '127.0.0.1' });
       httpServer = started.server;
       serverUrl = started.url;
     } catch (err) {
-      dialog.showErrorBox('微单工坊 启动失败', String((err && err.message) || err));
+      const busy = err && err.code === 'EADDRINUSE';
+      dialog.showErrorBox('微单工坊 启动失败', busy
+        ? `本机端口 ${APP_PORT} 被其他程序占用，无法启动。\n请关闭占用该端口的程序后再打开微单工坊。\n（不要随意改端口：本地数据按端口存放，换端口会读不到原来的 Key 和订单。）`
+        : String((err && err.message) || err));
       app.quit();
       return;
     }
