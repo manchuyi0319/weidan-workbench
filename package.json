@@ -1,0 +1,22 @@
+{
+  "name": "weidan-workbench",
+  "productName": "微单工坊",
+  "version": "1.2.0",
+  "description": "微单工坊 · 本地优先的个人创作工作台（桌面端，支持应用内自动更新）",
+  "private": true,
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/manchuyi0319/weidan-workbench.git"
+  },
+  "main": "electron/main.js",
+  "scripts": {
+    "start": "electron .",
+    "dist": "node scripts/build.mjs",
+    "release": "node scripts/release.mjs"
+  },
+  "devDependencies": {
+    "@electron/packager": "^20.3.1",
+    "electron": "^45.8.2"
+  }
+}

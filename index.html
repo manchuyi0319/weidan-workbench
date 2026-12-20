@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>微单工坊 · 个人创作工作台</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div class="app">
+    <aside class="side">
+      <div class="brand">
+        <span class="mark">微</span>
+        <div>
+          <b>微单工坊</b>
+          <small>个人创作工作台</small>
+        </div>
+      </div>
+      <nav id="nav">
+        <button data-page="overview" class="nav-btn"><i>01</i>总览</button>
+        <button data-page="orders" class="nav-btn"><i>02</i>订单</button>
+        <button data-page="line" class="nav-btn"><i>03</i>生产线</button>
+        <button data-page="inbox" class="nav-btn"><i>04</i>回收槽</button>
+        <button data-page="assets" class="nav-btn"><i>05</i>素材库</button>
+        <button data-page="templates" class="nav-btn"><i>06</i>模板与报价</button>
+        <button data-page="works" class="nav-btn"><i>07</i>能力与作品</button>
+        <button data-page="settings" class="nav-btn"><i>08</i>设置</button>
+      </nav>
+      <div class="side-bottom">
+        <button id="updatePill" class="update-pill" hidden></button>
+        <div class="side-foot" id="wsIndicator">工作区未连接</div>
+        <div class="side-ver" id="appVer"></div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="pageTitle">总览</h1>
+          <p id="pageSub"></p>
+        </div>
+        <div class="topbar-actions" id="topActions"></div>
+      </header>
+      <div id="banner"></div>
+      <section id="view" class="view"></section>
+    </main>
+  </div>
+
+  <div id="drawer" class="drawer" aria-hidden="true">
+    <div class="drawer-mask" id="drawerMask"></div>
+    <div class="drawer-panel" id="drawerPanel"></div>
+  </div>
+
+  <div id="modalRoot"></div>
+  <div id="toast"></div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

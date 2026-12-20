@@ -1,0 +1,255 @@
+// electron/main.js —— 微单工坊 桌面端主进程
+// 内嵌静态服务（随机本机端口）→ BrowserWindow 加载；工作区读写走原生 fs（经 preload 暴露）
+// 更新替换模式：--apply-update=<manifest> 启动的是临时目录里的新版本，只负责替换安装目录并重启
+const { app, BrowserWindow, dialog, ipcMain, shell, Menu } = require('electron');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const { startServer } = require('../server.js');
+const updater = require('./updater.js');
+
+const applyManifest = (() => {
+  const a = process.argv.find((x) => typeof x === 'string' && x.startsWith('--apply-update='));
+  return a ? a.slice('--apply-update='.length) : '';
+})();
+
+let mainWindow = null;
+let httpServer = null;
+let serverUrl = '';
+
+if (applyManifest) {
+  // 不抢单实例锁，也换到独立用户数据目录，避免和正常实例/用户数据互相干扰
+  app.setPath('userData', path.join(os.tmpdir(), 'weidan-update', 'apply-profile'));
+  app.whenReady().then(() => updater.runApplyUpdate(applyManifest));
+} else {
+  // 单实例：再次双击只唤起已有窗口
+  const gotLock = app.requestSingleInstanceLock();
+  if (!gotLock) {
+    app.quit();
+  } else {
+    app.on('second-instance', () => {
+      if (mainWindow) {
+        if (mainWindow.isMinimized()) mainWindow.restore();
+        mainWindow.focus();
+      }
+    });
+  }
+}
+
+const MIME = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
+  bmp: 'image/bmp', svg: 'image/svg+xml', mp4: 'video/mp4', mov: 'video/quicktime',
+  txt: 'text/plain', md: 'text/markdown', json: 'application/json', pdf: 'application/pdf',
+};
+
+function mimeOf(name) {
+  const e = path.extname(String(name || '')).slice(1).toLowerCase();
+  return MIME[e] || '';
+}
+
+/** 把相对路径限制在工作区根目录内，防止 ../ 越界 */
+function safeJoin(root, rel) {
+  if (!root) throw new Error('工作区未设置');
+  const base = path.resolve(root);
+  const full = path.resolve(base, String(rel || '').replace(/[\\/]+/g, path.sep));
+  if (full !== base && !full.startsWith(base + path.sep)) throw new Error('路径越出工作区：' + rel);
+  return full;
+}
+
+function registerIpc() {
+  ipcMain.handle('wb:pick', async () => {
+    const r = await dialog.showOpenDialog(mainWindow, {
+      title: '选择工作区文件夹',
+      buttonLabel: '用这个文件夹',
+      properties: ['openDirectory', 'createDirectory'],
+    });
+    if (r.canceled || !r.filePaths.length) return null;
+    return r.filePaths[0];
+  });
+
+  ipcMain.handle('wb:ensure', (e, root) => {
+    const base = safeJoin(root, '');
+    fs.mkdirSync(base, { recursive: true });
+    for (const n of ['素材库', '回收槽', '订单交付', '交付包']) {
+      fs.mkdirSync(path.join(base, n), { recursive: true });
+    }
+    return true;
+  });
+
+  ipcMain.handle('wb:readJson', (e, root, fname) => {
+    try { return fs.readFileSync(safeJoin(root, fname), 'utf8'); } catch (err) { return null; }
+  });
+
+  ipcMain.handle('wb:writeJson', (e, root, fname, str) => {
+    fs.writeFileSync(safeJoin(root, fname), String(str), 'utf8');
+    return true;
+  });
+
+  ipcMain.handle('wb:writeFile', (e, root, relPath, bytes) => {
+    const full = safeJoin(root, relPath);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, Buffer.from(bytes));
+    return true;
+  });
+
+  ipcMain.handle('wb:readFile', (e, root, relPath) => {
+    const full = safeJoin(root, relPath);
+    const buf = fs.readFileSync(full);
+    // 拷贝一份独立 ArrayBuffer 再回传
+    const copy = new Uint8Array(buf.length);
+    copy.set(buf);
+    return { name: path.basename(full), size: copy.length, bytes: copy };
+  });
+
+  ipcMain.handle('wb:scanInbox', (e, root) => {
+    const out = [];
+    const inbox = safeJoin(root, '回收槽');
+    if (!fs.existsSync(inbox)) return out;
+    const ignore = /\.(tmp|crdownload|part)$/i;
+    const push = (full, sub) => {
+      const name = path.basename(full);
+      if (!name || name.startsWith('.') || ignore.test(name)) return;
+      const st = fs.statSync(full);
+      if (!st.isFile()) return;
+      out.push({
+        name, size: st.size, lastModified: st.mtimeMs, sub,
+        key: name + '|' + st.size,
+        relPath: sub ? `回收槽/${sub}/${name}` : `回收槽/${name}`,
+      });
+    };
+    for (const ent of fs.readdirSync(inbox, { withFileTypes: true })) {
+      if (ent.name.startsWith('.')) continue;
+      const full = path.join(inbox, ent.name);
+      if (ent.isFile()) push(full, '');
+      else if (ent.isDirectory()) {
+        for (const sub of fs.readdirSync(full, { withFileTypes: true })) {
+          if (sub.name.startsWith('.') || !sub.isFile()) continue;
+          push(path.join(full, sub.name), ent.name);
+        }
+      }
+    }
+    return out;
+  });
+
+  ipcMain.handle('wb:copyInbox', (e, root, srcRel, relDir, targetName) => {
+    const src = safeJoin(root, srcRel);
+    const dest = safeJoin(root, `${relDir}/${targetName}`);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.copyFileSync(src, dest);
+    const st = fs.statSync(dest);
+    return { size: st.size, type: mimeOf(targetName) };
+  });
+
+  // ---- 应用更新 ----
+  ipcMain.handle('wb:getVersion', () => ({
+    version: app.getVersion(),
+    packaged: app.isPackaged,
+    repo: `${updater.REPO_OWNER}/${updater.REPO_NAME}`,
+  }));
+
+  ipcMain.handle('wb:checkUpdate', async () => {
+    try {
+      return await updater.checkUpdate();
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  });
+
+  ipcMain.handle('wb:openExternal', (e, url) => {
+    const u = String(url || '');
+    if (/^https?:\/\//i.test(u)) shell.openExternal(u);
+    return true;
+  });
+
+  ipcMain.handle('wb:applyUpdate', async () => {
+    try {
+      const info = await updater.checkUpdate();
+      if (!info.ok) return { ok: false, error: info.error || '检查更新失败' };
+      if (!info.available || !info.asset) return { ok: false, error: `已是最新版本（v${info.current}）` };
+      const onProgress = (p) => {
+        if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('wb:updateProgress', p);
+      };
+      await updater.downloadAndStage(info, onProgress);
+      setTimeout(() => {
+        if (httpServer) { try { httpServer.close(); } catch (e) {} }
+        app.quit();
+      }, 600);
+      return { ok: true, version: info.latest };
+    } catch (e) {
+      return { ok: false, error: String((e && e.message) || e) };
+    }
+  });
+}
+
+function createWindow() {
+  mainWindow = new BrowserWindow({
+    width: 1460,
+    height: 940,
+    minWidth: 1060,
+    minHeight: 700,
+    title: '微单工坊',
+    backgroundColor: '#f4efe5',
+    show: false,
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      spellcheck: false,
+    },
+  });
+
+  mainWindow.once('ready-to-show', () => mainWindow.show());
+  mainWindow.loadURL(serverUrl);
+
+  // 外链（快捷工具）用系统浏览器打开，不在应用里开新窗口
+  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
+    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+
+  // 常用键：Ctrl+R / F5 刷新，F12 开发者工具
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown') return;
+    const key = String(input.key).toLowerCase();
+    if (key === 'f12') {
+      mainWindow.webContents.toggleDevTools();
+      event.preventDefault();
+    } else if ((input.control && key === 'r') || key === 'f5') {
+      mainWindow.webContents.reload();
+      event.preventDefault();
+    }
+  });
+
+  mainWindow.on('closed', () => { mainWindow = null; });
+}
+
+if (!applyManifest) {
+  app.whenReady().then(async () => {
+    Menu.setApplicationMenu(null);
+    updater.cleanupStale();
+    registerIpc();
+    try {
+      const started = await startServer({ port: 0 });
+      httpServer = started.server;
+      serverUrl = started.url;
+    } catch (err) {
+      dialog.showErrorBox('微单工坊 启动失败', String((err && err.message) || err));
+      app.quit();
+      return;
+    }
+    createWindow();
+  });
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0 && serverUrl) createWindow();
+  });
+
+  app.on('window-all-closed', () => {
+    if (httpServer) {
+      try { httpServer.close(); } catch (e) {}
+      httpServer = null;
+    }
+    if (process.platform !== 'darwin') app.quit();
+  });
+}

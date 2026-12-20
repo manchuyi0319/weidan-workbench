@@ -1,0 +1,24 @@
+// electron/preload.js —— 把工作区文件读写与更新能力暴露给页面（window.wbNative）
+const { contextBridge, ipcRenderer } = require('electron');
+
+contextBridge.exposeInMainWorld('wbNative', {
+  pickWorkspace: () => ipcRenderer.invoke('wb:pick'),
+  ensureStructure: (root) => ipcRenderer.invoke('wb:ensure', root),
+  readJson: (root, fname) => ipcRenderer.invoke('wb:readJson', root, fname),
+  writeJson: (root, fname, str) => ipcRenderer.invoke('wb:writeJson', root, fname, str),
+  writeFile: (root, relPath, bytes) => ipcRenderer.invoke('wb:writeFile', root, relPath, bytes),
+  readFile: (root, relPath) => ipcRenderer.invoke('wb:readFile', root, relPath),
+  scanInbox: (root) => ipcRenderer.invoke('wb:scanInbox', root),
+  copyInbox: (root, srcRel, relDir, targetName) => ipcRenderer.invoke('wb:copyInbox', root, srcRel, relDir, targetName),
+
+  // 应用更新
+  getVersion: () => ipcRenderer.invoke('wb:getVersion'),
+  checkUpdate: () => ipcRenderer.invoke('wb:checkUpdate'),
+  applyUpdate: () => ipcRenderer.invoke('wb:applyUpdate'),
+  openExternal: (url) => ipcRenderer.invoke('wb:openExternal', url),
+  onUpdateProgress: (cb) => {
+    const listener = (_e, p) => { try { cb(p); } catch (err) {} };
+    ipcRenderer.on('wb:updateProgress', listener);
+    return () => ipcRenderer.removeListener('wb:updateProgress', listener);
+  },
+});
