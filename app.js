@@ -3,6 +3,9 @@ import * as FSA from './fs.js';
 import { comfy } from './adapters/comfyui.js';
 import { suggestInbox, nextVersionNo } from './adapters/inbox.js';
 import { adapterById, availableAdapters } from './adapters/registry.js';
+import { llmConfigured, llmCfg, writeStoryboard, polishShotPrompt, testConnection } from './adapters/llm.js';
+import { ASPECTS, aspectSize, newShot, ensureStoryboard, totalDur, storyboardText } from './storyboard.js';
+import { VIDEO_MODELS, modelInfo, guideOf, compileShot, compileStoryboard, lintPrompt } from './prompt-guides.js';
 import {
   ORDER_STATUS, TASK_STATUS, TASK_STATUS_COLOR, ORDER_STATUS_COLOR, SCENE_CATEGORIES,
   uid, nowISO, today, emptyState, normalizeState, nextOrderNo, safeName, templateOf,
@@ -155,6 +158,7 @@ const PAGE_META = {
   overview: ['总览', '一眼看清正在跑的单与待处理的事'],
   orders: ['订单', '接单、拆任务、复制履约单'],
   line: ['生产线', '任务看板：拖拽改变状态'],
+  studio: ['生成台', '一键成片：DeepSeek 写分镜 → 逐镜出画面 → 按模型官方格式编译视频提示词'],
   inbox: ['回收槽', '外部工具出稿 → 扫描 → 入库为版本'],
   assets: ['素材库', '产品图、logo、参考图、字体'],
   templates: ['模板与报价', '按品类预置交付物 / 工期 / 修改次数 / 验收清单'],
@@ -175,7 +179,7 @@ function render() {
   $('#topActions').innerHTML = '';
   const view = $('#view');
   const map = {
-    overview: renderOverview, orders: renderOrders, line: renderLine, inbox: renderInbox,
+    overview: renderOverview, orders: renderOrders, line: renderLine, studio: renderStudio, inbox: renderInbox,
     assets: renderAssets, templates: renderTemplates, works: renderWorks, settings: renderSettings,
   };
   map[page](view);
@@ -656,6 +660,10 @@ function renderDrawer() {
           <button class="btn sm" id="dwSavePrompt">保存提示词</button>
           <button class="btn sm" id="dwRegenPrompt">按模板重置</button>
         </div>
+        <div class="row mt8">
+          <button class="btn sm accent" id="dwStudio">去生成台做分镜</button>
+          <span class="hint">${t.storyboard && t.storyboard.shots && t.storyboard.shots.length ? '已有 ' + t.storyboard.shots.length + ' 镜分镜（' + esc(modelInfo(t.storyboard.model).name) + '）' : '一键成片：DeepSeek 写分镜 → 逐镜出画面 → 编译视频提示词'}</span>
+        </div>
       </div>
 
       <div class="drawer-sec">
@@ -744,6 +752,7 @@ function renderDrawer() {
   $('#dwStatus', panel).onchange = (e) => { t.status = e.target.value; saveState(); renderDrawer(); refreshCurrentPage(); };
 
   $('#dwCopyPrompt', panel).onclick = () => copyText($('#dwPrompt', panel).value, toast);
+  $('#dwStudio', panel).onclick = () => { studioSetTask(t.id); studio.msgs = {}; closeTaskDrawer(); go('studio'); };
   $('#dwSavePrompt', panel).onclick = () => { t.prompt = $('#dwPrompt', panel).value; saveState(); toast('提示词已保存'); };
   $('#dwRegenPrompt', panel).onclick = () => {
     t.prompt = buildPrompt(t, o, state);
@@ -935,6 +944,446 @@ async function previewFile(relPath) {
       <div class="modal-actions"><button class="btn" id="pvOk">关闭</button></div>`, true);
     $('#pvOk', m).onclick = () => { URL.revokeObjectURL(url); modalClose(); };
   } catch (e) { toast('读取失败：' + e.message, true); }
+}
+
+/* ============================== 生成台（一键成片 · 分镜工作台） ============================== */
+
+const studio = {
+  taskId: null,
+  guideModel: '',
+  busyShot: {},
+  msgs: {},
+};
+
+function studioPickTask() {
+  if (studio.taskId && taskById(studio.taskId)) return studio.taskId;
+  let saved = '';
+  try { saved = localStorage.getItem('wd-studio-task') || ''; } catch (e) {}
+  if (saved && taskById(saved)) { studio.taskId = saved; return saved; }
+  if (studio.taskId && !taskById(studio.taskId)) studio.taskId = null;
+  if (!studio.taskId && state.tasks.length) studio.taskId = state.tasks[0].id;
+  return studio.taskId;
+}
+
+function studioSetTask(id) {
+  studio.taskId = id || null;
+  studio.guideModel = '';
+  try { localStorage.setItem('wd-studio-task', id || ''); } catch (e) {}
+}
+
+function openExternalUrl(url) {
+  if (FSA.isNativeApp && window.wbNative && window.wbNative.openExternal) window.wbNative.openExternal(url);
+  else window.open(url, '_blank', 'noreferrer');
+}
+
+function paintShotMsg(view, id) {
+  const el = view.querySelector(`[data-msg="${CSS.escape(id)}"]`);
+  const m = studio.msgs[id];
+  if (el && m) { el.textContent = m.text; el.className = 'shot-state ' + (m.cls || ''); }
+}
+
+function shotCardHtml(sb, s, i) {
+  const msg = studio.msgs[s.id] || { text: '', cls: '' };
+  const busy = !!studio.busyShot[s.id];
+  const frameThumb = s.frame && s.frame.thumb;
+  const refThumb = s.ref && s.ref.thumb;
+  return `<div class="shot-card" data-shot="${s.id}">
+    <div class="shot-head">
+      <span class="shot-no">S${String(i + 1).padStart(2, '0')}</span>
+      <label class="shot-dur">时长 <input class="inline-input" type="number" min="1" max="45" value="${Math.max(1, Math.round(Number(s.dur) || 4))}" data-f="dur" /> 秒</label>
+      <span class="shot-state ${msg.cls}" data-msg="${esc(s.id)}">${esc(msg.text)}</span>
+      <span class="shot-tools">
+        <button class="btn sm" data-sh-up="${i}" ${i === 0 ? 'disabled' : ''} title="上移">↑</button>
+        <button class="btn sm" data-sh-down="${i}" ${i === sb.shots.length - 1 ? 'disabled' : ''} title="下移">↓</button>
+        <button class="btn sm danger" data-sh-del="${esc(s.id)}">删</button>
+      </span>
+    </div>
+    <div class="shot-body">
+      <div class="shot-col">
+        <div class="field"><label>口播句 <span class="hint">（后期配音；不写进视频提示词）</span></label><textarea class="input" data-f="voice" style="min-height:50px">${esc(s.voice)}</textarea></div>
+        <div class="field"><label>字幕 <span class="hint">（后期上屏，建议 ≤14 字）</span></label><input class="input" data-f="subtitle" value="${esc(s.subtitle)}" /></div>
+        <div class="field"><label>画面 <span class="hint">（主体 + 场景 + 动作，按发生顺序）</span></label><textarea class="input" data-f="visual" style="min-height:62px">${esc(s.visual)}</textarea></div>
+        <div class="grid-2">
+          <div class="field"><label>景别 / 运镜</label><input class="input" data-f="camera" value="${esc(s.camera)}" /></div>
+          <div class="field"><label>环境声 / 音效 <span class="hint">（给视频模型）</span></label><input class="input" data-f="sound" value="${esc(s.sound)}" /></div>
+        </div>
+      </div>
+      <div class="shot-col shot-side">
+        <div class="shot-frame ${frameThumb ? 'has' : ''}" ${s.frame && s.frame.path ? `data-frame-preview="${esc(s.frame.path)}"` : ''}>
+          ${frameThumb ? `<img src="${esc(frameThumb)}" alt="分镜图" />` : '<span>分镜图 / 首帧<br/>未生成</span>'}
+        </div>
+        <div class="row">
+          <button class="btn sm accent" data-sh-img="${esc(s.id)}" ${busy ? 'disabled' : ''}>生成画面</button>
+          <span class="hint">${esc(adapterById(sb.imageChannel || 'comfyui').label || '')}</span>
+        </div>
+        <div class="field"><label>生图提示词 <span class="hint">（空 = 画面 + 风格）</span></label><textarea class="input" data-f="imagePrompt" style="min-height:44px">${esc(s.imagePrompt)}</textarea></div>
+        <div class="field"><label>视频提示词 · ${esc(modelInfo(sb.model).name)}</label><textarea class="input mono-sm" data-f="videoPrompt" style="min-height:120px" placeholder="点「按官方格式生成」自动编译，或让 DeepSeek 按官方规范优化">${esc(s.videoPrompt)}</textarea></div>
+        <div class="row">
+          <button class="btn sm" data-sh-compile="${esc(s.id)}">按官方格式生成</button>
+          <button class="btn sm" data-sh-polish="${esc(s.id)}" ${busy ? 'disabled' : ''}>DeepSeek 优化</button>
+          <button class="btn sm ghost" data-sh-copy="${esc(s.id)}">复制</button>
+        </div>
+        <div class="field"><label>参考图 <span class="hint">（产品/主体，给 @图1 用）</span></label>
+          <div class="row">
+            ${refThumb ? `<span class="mini-thumb" ${s.ref.path ? `data-ref-preview="${esc(s.ref.path)}"` : ''}><img src="${esc(refThumb)}" alt="" /></span>` : '<span class="hint">未选</span>'}
+            <button class="btn sm" data-sh-pick="${esc(s.id)}">从素材库选</button>
+            ${s.ref ? `<button class="btn sm ghost" data-sh-unref="${esc(s.id)}">移除</button>` : ''}
+          </div>
+        </div>
+        ${s.ref ? `<input class="input" data-f="refNote" placeholder="参考图用途：如保持杯身颜色和磨砂质感，不沿用原图背景" value="${esc(s.refNote)}" />` : ''}
+      </div>
+    </div>
+  </div>`;
+}
+
+function refreshStudioPreview(view, sb) {
+  const full = compileStoryboard(sb.model, sb);
+  const pre = $('#sbFullPrompt', view);
+  if (pre) pre.textContent = full || '（还没有镜头：先写分镜，或点「＋ 加一镜」手写）';
+  const chars = Array.from(full).length;
+  const lim = guideOf(sb.model).limits.chars;
+  const cnt = $('#sbFullCount', view);
+  if (cnt) {
+    cnt.textContent = `字数 ${chars} / ${lim.toLocaleString()} · ${sb.shots.length} 镜合计 ${totalDur(sb)} 秒（目标 ${sb.duration} 秒）`;
+    cnt.className = 'hint' + (chars > lim ? ' bad' : '');
+  }
+  const lintEl = $('#sbLint', view);
+  if (lintEl) {
+    if (!sb.shots.length) lintEl.innerHTML = '';
+    else {
+      const lints = lintPrompt(sb.model, full);
+      lintEl.innerHTML = lints.length
+        ? `<div class="lint-warn"><b>提示词检查（${lints.length} 项待补）</b><ul>${lints.map(x => `<li>${esc(x)}</li>`).join('')}</ul></div>`
+        : '<div class="lint-ok">✓ 字数上限与必备排除项（字幕 / BGM / 水印）检查通过</div>';
+    }
+  }
+  const sum = $('#sbSum', view);
+  if (sum) sum.textContent = `${sb.shots.length} 镜 · 合计 ${totalDur(sb)} 秒 / 目标 ${((sb.duration) || 0)} 秒`;
+}
+
+function pickAssetModal() {
+  return new Promise((resolve) => {
+    const m = modalOpen(`
+      <h2>从素材库选参考图</h2>
+      <div class="modal-sub">产品图 / 主体参考，给 @图1 用；选主体清楚、背景干净的图</div>
+      ${state.assets.length
+        ? `<div class="asset-picker">${state.assets.map(a => `<button class="asset-pick" data-pick="${esc(a.id)}">${a.thumb ? `<img src="${esc(a.thumb)}" alt="" />` : '<span class="ph">无预览</span>'}<span class="nm">${esc(a.name)}</span></button>`).join('')}</div>`
+        : '<div class="empty">素材库是空的：先到「素材库」上传产品图。</div>'}
+      <div class="modal-actions"><button class="btn" id="apCancel">取消</button></div>`, true);
+    const close = (v) => { modalClose(); resolve(v); };
+    $('#apCancel', m).onclick = () => close(null);
+    $$('[data-pick]', m).forEach(b => { b.onclick = () => close(state.assets.find(x => x.id === b.dataset.pick) || null); });
+  });
+}
+
+async function generateShotImage(view, t, o, sb, s) {
+  if (ws.status !== 'granted' || !ws.handle) { toast('先连接工作区文件夹（设置 → 工作区）', true); return; }
+  if (studio.busyShot[s.id]) return;
+  const visual = (s.visual || '').trim();
+  const prompt = [((s.imagePrompt || '').trim() || visual), (s.imagePrompt ? '' : (s.camera || '').trim()), (s.imagePrompt ? '' : (sb.style || '').trim())].filter(Boolean).join('，');
+  if (!prompt) { toast('先填「画面」或「生图提示词」', true); return; }
+  const adp = adapterById(sb.imageChannel || 'comfyui');
+  const { width, height } = aspectSize(sb.aspect);
+  studio.busyShot[s.id] = true;
+  studio.msgs[s.id] = { text: '提交 ' + adp.label + '…', cls: '' };
+  paintShotMsg(view, s.id);
+  const btn = view.querySelector(`[data-sh-img="${CSS.escape(s.id)}"]`);
+  if (btn) btn.disabled = true;
+  try {
+    const results = await adp.generate({
+      state, prompt, negative: '水印, 文字变形, 乱码文字, 多余手指, 低清晰度', width, height, count: 1,
+      onStatus: (txt) => { studio.msgs[s.id] = { text: txt, cls: '' }; paintShotMsg(view, s.id); },
+    });
+    const r0 = results && results[0];
+    if (!r0 || !r0.blob) throw new Error('通道没有返回图片');
+    const ext = (r0.ext || 'png').toLowerCase();
+    const type = r0.blob.type || ('image/' + (ext === 'jpg' ? 'jpeg' : ext));
+    const dir = `素材库/分镜/${safeName(o.no || '未编号')}_${safeName(t.name)}`;
+    const fname = `${safeName(t.name)}_${s.id.slice(-3)}_${Date.now().toString(36)}.${ext}`;
+    const rel = `${dir}/${fname}`;
+    await FSA.writeFileAt(ws.handle, rel, r0.blob);
+    const thumb = await FSA.makeThumb(new File([r0.blob], fname, { type }), 480);
+    s.frame = { path: rel, thumb, name: fname };
+    s.status = '已有画面';
+    studio.busyShot[s.id] = false;
+    studio.msgs[s.id] = { text: '已存 素材库/分镜', cls: 'ok' };
+    sb.updatedAt = nowISO();
+    saveState();
+    renderStudio(view);
+    toast('分镜图已生成');
+  } catch (err) {
+    studio.busyShot[s.id] = false;
+    studio.msgs[s.id] = { text: '生成失败：' + (err.message || err), cls: 'err' };
+    if (btn) btn.disabled = false;
+    paintShotMsg(view, s.id);
+  }
+}
+
+function renderStudio(view) {
+  const tid = studioPickTask();
+  $('#topActions').innerHTML = state.tasks.length
+    ? `<select class="input" id="stuTask" style="width:auto;max-width:440px">${state.tasks.map(t => { const o = orderOf(t) || {}; return `<option value="${esc(t.id)}" ${t.id === tid ? 'selected' : ''}>${esc(o.no || '')} · ${esc(t.name)}（${esc(t.status)}）</option>`; }).join('')}</select>`
+    : '';
+  const sel = $('#stuTask');
+  if (sel) sel.onchange = () => { studioSetTask(sel.value); studio.msgs = {}; renderStudio(view); };
+
+  if (!tid) {
+    view.innerHTML = `<div class="empty"><b>还没有任务可分镜</b>先到「订单」新建订单（交付物会自动拆成任务），再回生成台一键成片。<div class="row" style="justify-content:center;margin-top:12px"><button class="btn primary" id="stuGoOrders">去订单页</button></div></div>`;
+    $('#stuGoOrders', view).onclick = () => go('orders');
+    return;
+  }
+  const t = taskById(tid);
+  const o = orderOf(t) || {};
+  const hadSb = !!(t.storyboard && typeof t.storyboard === 'object');
+  const sb = ensureStoryboard(t, o);
+  if (!hadSb) saveState();
+  const adapters = availableAdapters(state);
+  if (!sb.imageChannel || !adapters.some(a => a.id === sb.imageChannel)) sb.imageChannel = adapters[0] ? adapters[0].id : 'comfyui';
+  const guideModel = studio.guideModel || sb.model;
+  const g = guideOf(guideModel);
+  const gm = modelInfo(guideModel);
+  const llm = llmCfg(state);
+
+  view.innerHTML = `
+    <div class="stack studio">
+      <div class="card">
+        <div class="spread">
+          <h3 style="margin:0">项目输入 <small>${esc(o.no || '')} · ${esc(t.name)}</small></h3>
+          <span class="hint">${llmConfigured(state) ? 'DeepSeek 已配置：' + esc(llm.model) : 'DeepSeek 未配置 Key'}</span>
+        </div>
+        <div class="form-grid mt12">
+          <div class="field"><label>主题 / 产品</label><input class="input" id="sbTheme" value="${esc(sb.theme)}" placeholder="如：便携咖啡杯 / 夏日防晒衣" /></div>
+          <div class="field"><label>风格</label><input class="input" id="sbStyle" value="${esc(sb.style)}" /></div>
+          <div class="field full"><label>卖点 / 要求 <span class="hint">（给 DeepSeek 的创作依据）</span></label><textarea class="input" id="sbSelling" style="min-height:56px" placeholder="如：一杯三用、磨砂手感、300ml 轻便；目标人群通勤白领">${esc(sb.selling)}</textarea></div>
+          <div class="field full"><label>口播稿 <span class="hint">（可空：空 = DeepSeek 直接写；填了 = 按稿拆分镜，不大改原意）</span></label><textarea class="input" id="sbScript" style="min-height:56px">${esc(sb.script)}</textarea></div>
+          <div class="field"><label>画幅</label><select class="input" id="sbAspect">${ASPECTS.map(a => `<option value="${a.v}" ${sb.aspect === a.v ? 'selected' : ''}>${a.label}</option>`).join('')}</select></div>
+          <div class="field"><label>视频模型（提示词规范）</label><select class="input" id="sbModel">${VIDEO_MODELS.map(m => `<option value="${m.id}" ${sb.model === m.id ? 'selected' : ''}>${m.name}${m.official ? '' : '（通用规范）'}</option>`).join('')}</select></div>
+          <div class="field"><label>目标时长（秒）</label><input class="input" id="sbDuration" type="number" min="4" max="300" value="${Number(sb.duration) || 30}" /></div>
+          <div class="field"><label>镜头数</label><input class="input" id="sbShotCount" type="number" min="1" max="20" value="${Number(sb.shotCount) || 6}" /></div>
+          <div class="field"><label>分镜画面出图通道</label><select class="input" id="sbImgChannel">${adapters.map(a => `<option value="${a.id}" ${sb.imageChannel === a.id ? 'selected' : ''}>${esc(a.label)}${a.kind === 'local' ? '（本机 · 3198）' : '（云端配置）'}</option>`).join('')}</select></div>
+          <div class="field"><label>全片排除项（写进提示词的否定句）</label><input class="input" id="sbExclusions" value="${esc(sb.exclusions)}" /></div>
+        </div>
+        <div class="row mt12">
+          <button class="btn accent" id="sbWrite">DeepSeek 写分镜</button>
+          <button class="btn sm" id="sbGoSettings">DeepSeek 设置</button>
+          <span class="gen-status" id="sbWriteMsg"></span>
+        </div>
+        <p class="hint mt8">DeepSeek 按主题 / 卖点 / 时长 / 镜头数输出分镜（每镜：口播句、字幕、画面、景别运镜、环境声）。之后逐镜改、逐镜出分镜图、再按视频模型官方规范编译提示词。视频模型接口调用下一迭代接入，本版先把提示词做对。</p>
+      </div>
+
+      <div class="card section-gap">
+        <div class="spread">
+          <h3 style="margin:0">分镜表 <small id="sbSum"></small></h3>
+          <div class="row">
+            <button class="btn sm" id="sbAddShot">＋ 加一镜</button>
+            <button class="btn sm" id="sbCompileAll">全部按官方格式重编提示词</button>
+          </div>
+        </div>
+        <div class="shot-list mt12">
+          ${sb.shots.length ? sb.shots.map((s, i) => shotCardHtml(sb, s, i)).join('') : `<div class="empty"><b>还没有分镜</b>填好上面的主题 / 卖点，点「DeepSeek 写分镜」自动拆镜；也可以点「＋ 加一镜」手写。</div>`}
+        </div>
+      </div>
+
+      <div class="card section-gap">
+        <div class="spread">
+          <h3 style="margin:0">模型规范 &amp; 全片提示词</h3>
+          <div class="row">
+            <label class="hint">查看规范</label>
+            <select class="input" id="sbGuideModel" style="width:auto">
+              ${VIDEO_MODELS.map(m => `<option value="${m.id}" ${guideModel === m.id ? 'selected' : ''}>${m.name}${m.official ? '' : '（通用）'}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="guide-grid mt12">
+          <div class="guide-box">
+            <div class="guide-head"><b>${esc(gm.name)}</b> ${g.official ? '<span class="badge soft">官方规范</span>' : '<span class="badge soft">通用规范</span>'} ${g.docUrl ? `<a href="${esc(g.docUrl)}" target="_blank" rel="noreferrer" data-ext="${esc(g.docUrl)}">官方提示词文档</a>` : '<span class="hint">官方文档待录入，先按通用分镜写法</span>'}</div>
+            <dl class="guide-limits">
+              <dt>字数上限</dt><dd>${g.limits.chars.toLocaleString()} 字符</dd>
+              <dt>时长</dt><dd>${esc(g.limits.duration)}</dd>
+              <dt>画幅</dt><dd>${esc(g.limits.aspect)}</dd>
+              <dt>规格</dt><dd>${esc(g.limits.resolution)}</dd>
+              <dt>参考素材</dt><dd>${esc(g.limits.refs)}</dd>
+              <dt>声音</dt><dd>${esc(g.limits.audio)}</dd>
+            </dl>
+            <div class="guide-sec"><b>${g.official ? '官方结构' : '结构'}</b>
+              <ul>${g.structure.map(([k, v]) => `<li><code>${esc(k)}</code> ${esc(v)}</li>`).join('')}</ul>
+            </div>
+            <details class="guide-details"><summary>写作要点（${g.rules.length} 条）</summary><ol>${g.rules.map(r => `<li>${esc(r)}</li>`).join('')}</ol></details>
+            <details class="guide-details"><summary>官方示例</summary><pre class="box">${esc(g.example)}</pre></details>
+          </div>
+          <div class="guide-box">
+            <div class="spread"><b>全片提示词 <span class="hint">按 ${esc(modelInfo(sb.model).name)} 规范实时编译</span></b>
+              <span class="row"><button class="btn sm" id="sbCopyFull">复制全片提示词</button><button class="btn sm ghost" id="sbCopyScript">复制分镜脚本</button></span>
+            </div>
+            <pre class="box prompt-box" id="sbFullPrompt"></pre>
+            <div class="row mt8"><span class="hint" id="sbFullCount"></span></div>
+            <div id="sbLint" class="lint-box"></div>
+            <p class="hint mt8">口播句不写进视频提示词（后期配音），画面不要出现字幕/文字（后期叠加）。「全片提示词」适合一条提示词直出多镜头；逐镜生成请用每镜卡片里的「视频提示词」。</p>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+  // —— 顶部字段 ——
+  const setTop = (id, fn, ev = 'input') => {
+    const el = $(id, view);
+    if (!el) return;
+    el.addEventListener(ev, () => { fn(el.value); sb.updatedAt = nowISO(); saveState(); refreshStudioPreview(view, sb); });
+  };
+  setTop('#sbTheme', v => { sb.theme = v; });
+  setTop('#sbSelling', v => { sb.selling = v; });
+  setTop('#sbScript', v => { sb.script = v; });
+  setTop('#sbStyle', v => { sb.style = v; });
+  setTop('#sbExclusions', v => { sb.exclusions = v; });
+  setTop('#sbDuration', v => { sb.duration = Math.max(1, Math.round(Number(v) || 1)); });
+  setTop('#sbShotCount', v => { sb.shotCount = Math.max(1, Math.min(20, Math.round(Number(v) || 1))); });
+  $('#sbAspect', view).addEventListener('change', (e) => { sb.aspect = e.target.value; saveState(); refreshStudioPreview(view, sb); });
+  $('#sbImgChannel', view).addEventListener('change', (e) => { sb.imageChannel = e.target.value; saveState(); renderStudio(view); });
+  $('#sbModel', view).addEventListener('change', (e) => {
+    sb.model = e.target.value; studio.guideModel = ''; saveState(); renderStudio(view);
+    toast(`提示词规范切到 ${modelInfo(sb.model).name}：点「全部按官方格式重编提示词」刷新各镜`);
+  });
+  $('#sbGuideModel', view).onchange = (e) => { studio.guideModel = e.target.value; renderStudio(view); };
+  $('#sbGoSettings', view).onclick = () => go('settings');
+
+  // —— 镜头字段（输入即存） ——
+  $$('[data-shot]', view).forEach(card => {
+    const s = sb.shots.find(x => x.id === card.dataset.shot);
+    if (!s) return;
+    $$('[data-f]', card).forEach(el => {
+      el.addEventListener('input', () => {
+        const f = el.dataset.f;
+        s[f] = f === 'dur' ? Math.max(1, Math.round(Number(el.value) || 1)) : el.value;
+        sb.updatedAt = nowISO();
+        saveState();
+        if (f !== 'videoPrompt') refreshStudioPreview(view, sb);
+      });
+    });
+  });
+
+  // —— 按钮（事件委托） ——
+  view.onclick = async (e) => {
+    const link = e.target.closest('a[data-ext]');
+    if (link) { e.preventDefault(); openExternalUrl(link.dataset.ext); return; }
+    const fprev = e.target.closest('[data-frame-preview]');
+    if (fprev) { previewFile(fprev.dataset.framePreview); return; }
+    const rprev = e.target.closest('[data-ref-preview]');
+    if (rprev) { previewFile(rprev.dataset.refPreview); return; }
+    const b = e.target.closest('button');
+    if (!b) return;
+
+    if (b.id === 'sbAddShot') {
+      sb.shots.push(newShot({ dur: 4 }));
+      sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      toast('已加一镜');
+      return;
+    }
+    if (b.id === 'sbCompileAll') {
+      if (!sb.shots.length) { toast('还没有镜头', true); return; }
+      sb.shots.forEach((s, i) => { s.videoPrompt = compileShot(sb.model, sb, s, i); });
+      sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      toast(`已按 ${modelInfo(sb.model).name} 规范编译 ${sb.shots.length} 镜提示词`);
+      return;
+    }
+    if (b.id === 'sbCopyFull') { copyText(compileStoryboard(sb.model, sb), toast); return; }
+    if (b.id === 'sbCopyScript') { copyText(storyboardText(sb), toast); return; }
+    if (b.id === 'sbWrite') {
+      if (!llmConfigured(state)) { toast('先在 设置 → 生成模型 填 DeepSeek API Key', true); return; }
+      if (sb.shots.length) {
+        const ok = await confirmModal('用 DeepSeek 重写分镜', `会覆盖当前 ${sb.shots.length} 个镜头，确定？`, '重写分镜', true);
+        if (!ok) return;
+      }
+      const btn = $('#sbWrite', view);
+      const msgEl = $('#sbWriteMsg', view);
+      const setMsg = (txt, cls = '') => { if (msgEl) { msgEl.textContent = txt; msgEl.className = 'gen-status ' + cls; } };
+      btn.disabled = true;
+      try {
+        const r = await writeStoryboard({
+          state,
+          brief: { theme: sb.theme, selling: sb.selling, script: sb.script, style: sb.style, aspect: sb.aspect, duration: sb.duration, shotCount: sb.shotCount },
+          onStatus: (txt) => setMsg(txt),
+        });
+        sb.title = r.title || sb.title;
+        sb.script = r.script || sb.script;
+        sb.shots = r.shots;
+        sb.updatedAt = nowISO();
+        studio.msgs = {};
+        studio.busyShot = {};
+        saveState();
+        toast(`DeepSeek 已写出 ${r.shots.length} 镜`);
+        renderStudio(view);
+      } catch (err) {
+        setMsg('写分镜失败：' + (err.message || err), 'err');
+        btn.disabled = false;
+      }
+      return;
+    }
+
+    const delId = b.dataset.shDel;
+    if (delId) {
+      const i = sb.shots.findIndex(x => x.id === delId);
+      if (i < 0) return;
+      const ok = await confirmModal('删除镜头', `删除 S${String(i + 1).padStart(2, '0')}？`, '删除', true);
+      if (!ok) return;
+      sb.shots.splice(i, 1); sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      return;
+    }
+    if (b.dataset.shUp !== undefined || b.dataset.shDown !== undefined) {
+      const up = b.dataset.shUp !== undefined;
+      const i = Number(up ? b.dataset.shUp : b.dataset.shDown);
+      const j = up ? i - 1 : i + 1;
+      if (j < 0 || j >= sb.shots.length) return;
+      const tmp = sb.shots[i]; sb.shots[i] = sb.shots[j]; sb.shots[j] = tmp;
+      sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      return;
+    }
+    const id = b.dataset.shImg || b.dataset.shPick || b.dataset.shUnref || b.dataset.shCompile || b.dataset.shPolish || b.dataset.shCopy;
+    if (!id) return;
+    const idx = sb.shots.findIndex(x => x.id === id);
+    const s = idx >= 0 ? sb.shots[idx] : null;
+    if (!s) return;
+
+    if (b.dataset.shImg) { await generateShotImage(view, t, o, sb, s); return; }
+    if (b.dataset.shPick) {
+      const a = await pickAssetModal();
+      if (!a) return;
+      s.ref = { path: a.relPath, thumb: a.thumb || '', name: a.name };
+      sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      toast('已设为参考图（@图1）');
+      return;
+    }
+    if (b.dataset.shUnref) { s.ref = null; s.refNote = ''; sb.updatedAt = nowISO(); saveState(); renderStudio(view); return; }
+    if (b.dataset.shCompile) {
+      s.videoPrompt = compileShot(sb.model, sb, s, idx);
+      sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      toast(`S${String(idx + 1).padStart(2, '0')} 已按 ${modelInfo(sb.model).name} 规范生成`);
+      return;
+    }
+    if (b.dataset.shCopy) { copyText(s.videoPrompt || compileShot(sb.model, sb, s, idx), toast); return; }
+    if (b.dataset.shPolish) {
+      if (!llmConfigured(state)) { toast('先在 设置 → 生成模型 填 DeepSeek API Key', true); return; }
+      if (studio.busyShot[s.id]) return;
+      studio.busyShot[s.id] = true;
+      studio.msgs[s.id] = { text: 'DeepSeek 按规范优化中…', cls: '' };
+      paintShotMsg(view, s.id);
+      b.disabled = true;
+      try {
+        const txt = await polishShotPrompt({ state, modelId: sb.model, sb, shot: s, idx });
+        s.videoPrompt = txt;
+        studio.busyShot[s.id] = false;
+        studio.msgs[s.id] = { text: 'DeepSeek 已优化', cls: 'ok' };
+        sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+        toast('已按 ' + modelInfo(sb.model).name + ' 规范优化');
+      } catch (err) {
+        studio.busyShot[s.id] = false;
+        studio.msgs[s.id] = { text: '优化失败：' + (err.message || err), cls: 'err' };
+        b.disabled = false;
+        paintShotMsg(view, s.id);
+      }
+    }
+  };
+
+  refreshStudioPreview(view, sb);
 }
 
 /* ============================== 回收槽 ============================== */
@@ -1406,6 +1855,8 @@ function openWorkModal(w) {
 function renderSettings(view) {
   const comfyCfg = state.settings.comfy;
   const apiCfg = state.settings.api;
+  const genCfg = state.settings.gen;
+  const llmCfgNow = genCfg.llm;
   view.innerHTML = `
     <div class="stack">
       <div class="card">
@@ -1473,6 +1924,26 @@ function renderSettings(view) {
           <span class="gen-status" id="apiMsg"></span>
         </div>
         <p class="hint mt8">按平台文档填地址 / 请求头 / 请求体模板；结果字段路径指向返回 JSON 里图片 URL 或 base64 的数组（如 data.images）。请求经本地 /api/proxy 发出，避开浏览器 CORS。启用保存后，任务抽屉的「输出通道」才会出现「云端 API」。</p>
+      </div>
+
+      <div class="card">
+        <h3>生成模型 <small>DeepSeek 写分镜 / 优化提示词 · 视频模型提示词规范</small></h3>
+        <div class="form-grid">
+          <div class="field"><label>DeepSeek API Key（只存本机）</label><input class="input" id="llmKey" type="password" autocomplete="off" placeholder="sk-..." value="${esc(llmCfgNow.apiKey || '')}" /></div>
+          <div class="field"><label>接口地址</label><input class="input" id="llmBase" value="${esc(llmCfgNow.baseUrl || 'https://api.deepseek.com')}" /></div>
+          <div class="field"><label>模型</label><input class="input" id="llmModel" list="llmModels" value="${esc(llmCfgNow.model || 'deepseek-chat')}" /><datalist id="llmModels"><option value="deepseek-chat"></option><option value="deepseek-reasoner"></option></datalist></div>
+          <div class="field"><label>温度（0–1.5，越高越发散）</label><input class="input" id="llmTemp" type="number" step="0.1" min="0" max="1.5" value="${llmCfgNow.temperature ?? 0.8}" /></div>
+        </div>
+        <div class="row mt8">
+          <button class="btn primary" id="llmSave">保存</button>
+          <button class="btn" id="llmTest">测试连接</button>
+          <span class="gen-status" id="llmMsg"></span>
+        </div>
+        <table class="tbl mt12">
+          <thead><tr><th>视频模型</th><th>厂商</th><th>能力</th><th>提示词规范</th></tr></thead>
+          <tbody>${VIDEO_MODELS.map(m => `<tr><td class="nowrap"><b>${esc(m.name)}</b></td><td class="nowrap">${esc(m.vendor || '—')}</td><td>${esc(m.brief)}</td><td class="nowrap">${m.official ? '官方规范已录入' : '通用分镜（官方文档待录入）'}</td></tr>`).join('')}</tbody>
+        </table>
+        <p class="hint mt8">DeepSeek 负责在「生成台」写分镜、按所选视频模型的官方规范优化提示词。视频模型（HappyWan / MAGI-2 / Muse / Seedance 2.6）本版做提示词规范与编译；各平台接口调用下一迭代接入，届时在这里填平台 Key。请求经本地 /api/proxy 发出，Key 只存本机工作台数据、不写进代码。</p>
       </div>
 
       <div class="card">
@@ -1562,6 +2033,33 @@ function renderSettings(view) {
       const r = await adapterById('httpapi').health(state);
       apiMsg.textContent = '可用：' + ((r && r.devices) || []).join(' / '); apiMsg.className = 'gen-status ok';
     } catch (e) { apiMsg.textContent = e.message; apiMsg.className = 'gen-status err'; }
+  };
+
+  // 生成模型（DeepSeek）
+  const llmMsg = $('#llmMsg', view);
+  const readLlmForm = () => ({
+    apiKey: $('#llmKey', view).value.trim(),
+    baseUrl: ($('#llmBase', view).value.trim() || 'https://api.deepseek.com').replace(/\/+$/, ''),
+    model: $('#llmModel', view).value.trim() || 'deepseek-chat',
+    temperature: Math.min(1.5, Math.max(0, Number($('#llmTemp', view).value) || 0.8)),
+  });
+  $('#llmSave', view).onclick = () => {
+    const v = readLlmForm();
+    if (v.apiKey && !/^sk-/.test(v.apiKey)) { llmMsg.textContent = 'API Key 一般以 sk- 开头，请再核对一下（仍会保存）'; llmMsg.className = 'gen-status'; }
+    state.settings.gen.llm = Object.assign({}, state.settings.gen.llm, v);
+    saveState(); render(); toast('生成模型配置已保存');
+  };
+  $('#llmTest', view).onclick = async () => {
+    const v = readLlmForm();
+    if (!v.apiKey) { llmMsg.textContent = '还没填 DeepSeek API Key'; llmMsg.className = 'gen-status err'; return; }
+    state.settings.gen.llm = Object.assign({}, state.settings.gen.llm, v);
+    llmMsg.textContent = '连接测试中…'; llmMsg.className = 'gen-status';
+    try {
+      const reply = await testConnection(state);
+      llmMsg.textContent = '连接正常：DeepSeek 回复「' + reply + '」'; llmMsg.className = 'gen-status ok';
+    } catch (e) {
+      llmMsg.textContent = (e && e.message) || String(e); llmMsg.className = 'gen-status err';
+    }
   };
 
   // 应用更新

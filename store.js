@@ -98,6 +98,10 @@ export function emptyState() {
         bodyTemplate: '{"prompt":"{{prompt}}","negative_prompt":"{{negative}}","width":{{width}},"height":{{height}},"n":{{count}}}',
         resultPath: 'data.images',
       },
+      gen: {
+        llm: { apiKey: '', baseUrl: 'https://api.deepseek.com', model: 'deepseek-chat', temperature: 0.8 },
+        defaultVideoModel: 'happywan',
+      },
     },
     templates: DEFAULT_TEMPLATES.map(t => JSON.parse(JSON.stringify(t))),
     sizePresets: DEFAULT_PRESETS.map(p => ({ ...p })),
@@ -118,6 +122,8 @@ export function normalizeState(s) {
   out.settings = Object.assign({}, base.settings, s.settings || {});
   out.settings.comfy = Object.assign({}, base.settings.comfy, (s.settings || {}).comfy || {});
   out.settings.api = Object.assign({}, base.settings.api, (s.settings || {}).api || {});
+  out.settings.gen = Object.assign({}, base.settings.gen, (s.settings || {}).gen || {});
+  out.settings.gen.llm = Object.assign({}, base.settings.gen.llm, ((s.settings || {}).gen || {}).llm || {});
   out.settings.tools = Array.isArray((s.settings || {}).tools) ? s.settings.tools : base.settings.tools;
   out.templates = Array.isArray(s.templates) && s.templates.length ? s.templates : base.templates;
   out.sizePresets = Array.isArray(s.sizePresets) && s.sizePresets.length ? s.sizePresets : base.sizePresets;
