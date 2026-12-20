@@ -16,6 +16,7 @@ const applyManifest = (() => {
 let mainWindow = null;
 let httpServer = null;
 let serverUrl = '';
+let shortcutNotice = '';
 
 if (applyManifest) {
   // 不抢单实例锁，也换到独立用户数据目录，避免和正常实例/用户数据互相干扰
@@ -54,6 +55,40 @@ function safeJoin(root, rel) {
   const full = path.resolve(base, String(rel || '').replace(/[\\/]+/g, path.sep));
   if (full !== base && !full.startsWith(base + path.sep)) throw new Error('路径越出工作区：' + rel);
   return full;
+}
+
+// ---- 桌面快捷方式（Electron 自带 shell.writeShortcutLink，不需要安装器）----
+function shortcutMarkerPath() {
+  return path.join(app.getPath('userData'), 'shortcut-created.flag');
+}
+
+function desktopDir() {
+  // 测试时可用 WB_DESKTOP_DIR 指到临时目录，避免在真实桌面留下测试快捷方式
+  return process.env.WB_DESKTOP_DIR || app.getPath('desktop');
+}
+
+/** 创建桌面快捷方式；首次启动自动调用一次（靠 marker 记住，删了不会每次重弹）；force=true 忽略 marker */
+function createDesktopShortcut(force = false) {
+  if (!app.isPackaged) return { ok: false, reason: '开发模式不创建桌面快捷方式' };
+  if (process.platform !== 'win32') return { ok: false, reason: '仅支持 Windows' };
+  const marker = shortcutMarkerPath();
+  if (!force && fs.existsSync(marker)) return { ok: true, skipped: true, path: '' };
+  try {
+    const lnk = path.join(desktopDir(), '微单工坊.lnk');
+    const ok = shell.writeShortcutLink(lnk, 'create', {
+      target: process.execPath,
+      cwd: path.dirname(process.execPath),
+      description: '微单工坊 · 个人创作工作台',
+      icon: process.execPath,
+      iconIndex: 0,
+    });
+    if (!ok) throw new Error('系统未能写入快捷方式');
+    fs.mkdirSync(path.dirname(marker), { recursive: true });
+    fs.writeFileSync(marker, new Date().toISOString(), 'utf8');
+    return { ok: true, skipped: false, path: lnk };
+  } catch (e) {
+    return { ok: false, error: String((e && e.message) || e) };
+  }
 }
 
 function registerIpc() {
@@ -145,7 +180,10 @@ function registerIpc() {
     version: app.getVersion(),
     packaged: app.isPackaged,
     repo: `${updater.REPO_OWNER}/${updater.REPO_NAME}`,
+    shortcutNotice, // 首次启动自动建了桌面快捷方式时返回路径
   }));
+
+  ipcMain.handle('wb:createShortcut', () => createDesktopShortcut(true));
 
   ipcMain.handle('wb:checkUpdate', async () => {
     try {
@@ -229,6 +267,10 @@ if (!applyManifest) {
     Menu.setApplicationMenu(null);
     updater.cleanupStale();
     registerIpc();
+    try {
+      const sc = createDesktopShortcut(false);
+      if (sc && sc.ok && !sc.skipped && sc.path) shortcutNotice = sc.path;
+    } catch (e) { /* 创建快捷方式失败不影响启动 */ }
     try {
       const started = await startServer({ port: 0 });
       httpServer = started.server;

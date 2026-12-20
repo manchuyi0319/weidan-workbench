@@ -1480,10 +1480,11 @@ function renderSettings(view) {
         <p class="small">当前版本：<b>${updater.info ? 'v' + esc(updater.info.version) : (hasUpdater() ? '（读取中）' : '浏览器网页版')}</b>${updater.info && !updater.info.packaged ? ' · <span class="muted">开发模式</span>' : ''} · 仓库 <a href="https://github.com/${UPDATE_REPO}" target="_blank" rel="noreferrer" id="stRepoLink">${UPDATE_REPO}</a></p>
         <div class="row">
           <button class="btn" id="stUpdateCheck" ${hasUpdater() ? '' : 'disabled'}>检查更新</button>
+          <button class="btn" id="stShortcut" ${hasUpdater() && updater.info && updater.info.packaged ? '' : 'disabled'}>创建桌面快捷方式</button>
           ${updater.latest && updater.latest.available ? `<button class="btn primary" id="stUpdateGo">下载并更新到 v${esc(updater.latest.latest)}</button>` : ''}
           <span class="gen-status" id="stUpdateMsg"></span>
         </div>
-        <p class="hint mt8">${hasUpdater() ? '启动后自动检查最新版本；有新版本时左侧栏会出现提示，点击即可下载、替换程序文件并自动重启。更新只动程序目录，工作区里的数据不受影响，也不会上传任何数据。' : '浏览器网页版不支持应用内更新；Windows 桌面版启动后会自动检查更新，点击即可一键升级。'}</p>
+        <p class="hint mt8">${hasUpdater() ? '启动后自动检查最新版本；有新版本时左侧栏会出现提示，点击即可下载、替换程序文件并自动重启。首次启动会自动在桌面创建「微单工坊」快捷方式（只建一次，删了可点上面的按钮重建）。更新只动程序目录，工作区里的数据不受影响，也不会上传任何数据。' : '浏览器网页版不支持应用内更新；Windows 桌面版启动后会自动检查更新，点击即可一键升级。'}</p>
       </div>
 
       <div class="card">
@@ -1582,6 +1583,16 @@ function renderSettings(view) {
   };
   const upGo = $('#stUpdateGo', view);
   if (upGo) upGo.onclick = () => openUpdateModal();
+  const scBtn = $('#stShortcut', view);
+  if (scBtn) scBtn.onclick = async () => {
+    try {
+      const r = await window.wbNative.createShortcut();
+      if (r && r.ok) toast('已创建桌面快捷方式「微单工坊」');
+      else toast('创建快捷方式失败：' + ((r && (r.error || r.reason)) || '未知错误'), true);
+    } catch (e) {
+      toast('创建快捷方式失败：' + (e.message || e), true);
+    }
+  };
   const repoLink = $('#stRepoLink', view);
   if (repoLink) repoLink.onclick = (e) => { e.preventDefault(); window.wbNative.openExternal(repoLink.href); };
 
@@ -1626,6 +1637,7 @@ async function initUpdater() {
   if (!hasUpdater()) return;
   try { updater.info = await window.wbNative.getVersion(); } catch (e) {}
   paintVersion();
+  if (updater.info && updater.info.shortcutNotice) toast('已在桌面创建快捷方式「微单工坊」');
   // 刚完成更新重启：给个提示
   try {
     const pending = localStorage.getItem('wd-updating-to');

@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('wbNative', {
 
   // 应用更新
   getVersion: () => ipcRenderer.invoke('wb:getVersion'),
+  createShortcut: () => ipcRenderer.invoke('wb:createShortcut'),
   checkUpdate: () => ipcRenderer.invoke('wb:checkUpdate'),
   applyUpdate: () => ipcRenderer.invoke('wb:applyUpdate'),
   openExternal: (url) => ipcRenderer.invoke('wb:openExternal', url),
