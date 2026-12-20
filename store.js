@@ -107,6 +107,7 @@ export function emptyState() {
     sizePresets: DEFAULT_PRESETS.map(p => ({ ...p })),
     orders: [],
     tasks: [],
+    freeStoryboards: [],
     assets: [],
     works: [],
     capability: { accepting: false, weeklyCapacity: 3, bio: '', selected: {}, formats: [] },
@@ -129,6 +130,9 @@ export function normalizeState(s) {
   out.sizePresets = Array.isArray(s.sizePresets) && s.sizePresets.length ? s.sizePresets : base.sizePresets;
   out.orders = Array.isArray(s.orders) ? s.orders : [];
   out.tasks = Array.isArray(s.tasks) ? s.tasks : [];
+  out.freeStoryboards = (Array.isArray(s.freeStoryboards) ? s.freeStoryboards : [])
+    .filter(x => x && typeof x === 'object')
+    .map(x => x.id ? x : Object.assign({}, x, { id: uid('sb') }));
   out.assets = Array.isArray(s.assets) ? s.assets : [];
   out.works = Array.isArray(s.works) ? s.works : [];
   out.capability = Object.assign({}, base.capability, s.capability || {});

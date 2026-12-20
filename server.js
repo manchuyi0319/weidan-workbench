@@ -70,15 +70,19 @@ function createHandler({ comfyUrl = DEFAULT_COMFY } = {}) {
       const body = Buffer.concat(chunks);
       const headers = { ...req.headers };
       delete headers.host; delete headers.origin; delete headers.referer; delete headers['content-length'];
+      // 不让上游压缩：Node 代理只回传压缩后的字节却不带 Content-Encoding 时，浏览器拿到的是乱码（DeepSeek 返回无法解析）
+      delete headers['accept-encoding'];
       headers.host = t.host;
       if (body.length) headers['content-length'] = body.length;
       const preq = mod.request(
         { hostname: t.hostname, port: t.port || undefined, path: t.pathname + t.search, method: req.method, headers, timeout: 300000 },
         (pres) => {
-          res.writeHead(pres.statusCode || 502, {
+          const outHeaders = {
             'Content-Type': pres.headers['content-type'] || 'application/octet-stream',
             'Cache-Control': 'no-store',
-          });
+          };
+          if (pres.headers['content-encoding']) outHeaders['Content-Encoding'] = pres.headers['content-encoding'];
+          res.writeHead(pres.statusCode || 502, outHeaders);
           pres.pipe(res);
         }
       );

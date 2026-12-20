@@ -63,20 +63,36 @@ export function newStoryboard(task, order) {
   };
 }
 
-/** 取任务的分镜；没有就按任务/订单建一条空分镜 */
-export function ensureStoryboard(task, order) {
-  if (!task) return null;
-  if (!task.storyboard || typeof task.storyboard !== 'object') {
-    task.storyboard = newStoryboard(task, order);
-  }
-  const sb = task.storyboard;
-  const d = newStoryboard(task, order);
+/** 补齐一条分镜的缺失字段（旧数据 / 自由分镜通用） */
+export function normalizeStoryboard(sb, task, order) {
+  const d = newStoryboard(task || {}, order || {});
+  if (!sb || typeof sb !== 'object') sb = d;
   for (const k of ['id', 'title', 'theme', 'selling', 'script', 'style', 'aspect', 'model', 'imageChannel', 'exclusions', 'duration', 'shotCount']) {
     if (sb[k] === undefined || sb[k] === null) sb[k] = d[k];
   }
   if (!Array.isArray(sb.shots)) sb.shots = [];
   sb.shots = sb.shots.map(s => Object.assign(newShot(), s || {}));
   return sb;
+}
+
+/** 自由分镜（生成台直接创作，不绑定订单 / 任务） */
+export function newFreeStoryboard() {
+  const d = newStoryboard({ name: '' }, {});
+  d.id = uid('sb');
+  d.free = true;
+  d.title = '';
+  d.theme = '';
+  d.selling = '';
+  return d;
+}
+
+/** 取任务的分镜；没有就按任务/订单建一条空分镜 */
+export function ensureStoryboard(task, order) {
+  if (!task) return null;
+  if (!task.storyboard || typeof task.storyboard !== 'object') {
+    task.storyboard = newStoryboard(task, order);
+  }
+  return normalizeStoryboard(task.storyboard, task, order);
 }
 
 /** 分镜总时长（秒） */

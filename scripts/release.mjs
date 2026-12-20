@@ -10,6 +10,7 @@
 // 用法：
 //   npm run release                          # 正常发布（要求工作区干净、package.json 版本已改）
 //   npm run release -- --skip-build          # 跳过打包，用 dist/ 现有产物
+//   npm run release -- --skip-build --build-dir=<dir>  # 用 WB_OUT_DIR 打出的临时目录（dist 里的程序正在运行时）
 //   npm run release -- --notes "更新说明"     # 自定义更新说明
 //   npm run release -- --notes-file notes.md # 从文件读更新说明
 //   npm run release -- --sync-only           # 只同步源码到 GitHub，不发 Release
@@ -162,8 +163,9 @@ function main() {
   const auth = spawnSync('gh', ['auth', 'status'], { cwd: ROOT, encoding: 'utf8' });
   if (auth.status !== 0) die('gh 未登录，先运行 gh auth login');
 
-  // 1) 打包
-  const appDir = path.join(ROOT, 'dist', APP_DIR_NAME);
+  // 1) 打包（--build-dir 可指向 WB_OUT_DIR 打出来的临时目录，避开被运行中程序占用的 dist/）
+  const buildDir = opt('--build-dir') ? path.resolve(opt('--build-dir')) : path.join(ROOT, 'dist');
+  const appDir = path.join(buildDir, APP_DIR_NAME);
   if (!flag('--skip-build')) {
     log('打包 Windows x64 应用（scripts/build.mjs）');
     const env = {

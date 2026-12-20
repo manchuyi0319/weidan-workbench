@@ -64,7 +64,7 @@
 
 ### 生成台（一键成片 · 分镜工作台）
 
-一个任务一条分镜（存在 `工作台数据.json` 的 `tasks[].storyboard`），不走无限画布：
+一个任务一条分镜（存在 `工作台数据.json` 的 `tasks[].storyboard`），不走无限画布。**不建订单也能用**：没有订单任务时生成台自动开一条「自由分镜」（存 `freeStoryboards[]`，不绑定订单），顶部下拉可随时切换订单任务 / 自由分镜，或点「＋ 新建自由分镜」。
 
 1. **项目输入**：主题 / 卖点 / 口播稿（可空）/ 风格 / 画幅 / 目标时长 / 镜头数 / 分镜出图通道 / 全片排除项。
 2. **DeepSeek 写分镜**：按镜头数输出每镜 `口播句 / 字幕 / 画面 / 景别运镜 / 环境声`，口播语速按 4–5 字/秒折算，时长求和贴近目标。口播稿非空时按原意拆镜。
@@ -129,6 +129,8 @@ npm run release
 
 脚本会：打包 → 压完整 zip 和快速更新包（app.asar）到 `dist/release/` 并生成 `update.json` → 把 git 跟踪的源码同步到 GitHub `main` → 创建 `v<版本>` Release 并上传这三个文件。
 已安装的旧版本下次启动（或点「检查更新」）就会看到新版本并一键升级。
+
+> 如果本机 `dist/微单工坊-win32-x64/微单工坊.exe` 正在运行，打包删不掉旧目录：改用 `WB_OUT_DIR=%TEMP%\wd-build node scripts/build.mjs` 打到临时目录，再 `npm run release -- --skip-build --build-dir=%TEMP%\wd-build`。
 
 > 前置：已 `gh auth login`（有 `repo` 权限）。脚本走 GitHub API，不依赖 `git push` 直连。
 

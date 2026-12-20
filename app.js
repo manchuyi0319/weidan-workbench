@@ -4,7 +4,7 @@ import { comfy } from './adapters/comfyui.js';
 import { suggestInbox, nextVersionNo } from './adapters/inbox.js';
 import { adapterById, availableAdapters } from './adapters/registry.js';
 import { llmConfigured, llmCfg, writeStoryboard, polishShotPrompt, testConnection } from './adapters/llm.js';
-import { ASPECTS, aspectSize, newShot, ensureStoryboard, totalDur, storyboardText } from './storyboard.js';
+import { ASPECTS, aspectSize, newShot, ensureStoryboard, totalDur, storyboardText, normalizeStoryboard, newFreeStoryboard } from './storyboard.js';
 import { VIDEO_MODELS, modelInfo, guideOf, compileShot, compileStoryboard, lintPrompt } from './prompt-guides.js';
 import {
   ORDER_STATUS, TASK_STATUS, TASK_STATUS_COLOR, ORDER_STATUS_COLOR, SCENE_CATEGORIES,
@@ -955,14 +955,27 @@ const studio = {
   msgs: {},
 };
 
+/** 生成台选中项：订单任务（task）或自由分镜（free），id 统一存在 studio.taskId */
+function studioTarget(id) {
+  if (!id) return null;
+  const t = taskById(id);
+  if (t) return { kind: 'task', t };
+  const sb = (state.freeStoryboards || []).find(x => x.id === id);
+  if (sb) return { kind: 'free', sb };
+  return null;
+}
+
 function studioPickTask() {
-  if (studio.taskId && taskById(studio.taskId)) return studio.taskId;
-  let saved = '';
-  try { saved = localStorage.getItem('wd-studio-task') || ''; } catch (e) {}
-  if (saved && taskById(saved)) { studio.taskId = saved; return saved; }
-  if (studio.taskId && !taskById(studio.taskId)) studio.taskId = null;
-  if (!studio.taskId && state.tasks.length) studio.taskId = state.tasks[0].id;
-  return studio.taskId;
+  let saved = studio.taskId || '';
+  if (!saved) { try { saved = localStorage.getItem('wd-studio-task') || ''; } catch (e) {} }
+  if (saved && studioTarget(saved)) { studio.taskId = saved; return saved; }
+  studio.taskId = null;
+  if (state.tasks.length) { studio.taskId = state.tasks[0].id; return studio.taskId; }
+  if ((state.freeStoryboards || []).length) {
+    studio.taskId = state.freeStoryboards[state.freeStoryboards.length - 1].id;
+    return studio.taskId;
+  }
+  return null;
 }
 
 function studioSetTask(id) {
@@ -1120,23 +1133,42 @@ async function generateShotImage(view, t, o, sb, s) {
 }
 
 function renderStudio(view) {
-  const tid = studioPickTask();
-  $('#topActions').innerHTML = state.tasks.length
-    ? `<select class="input" id="stuTask" style="width:auto;max-width:440px">${state.tasks.map(t => { const o = orderOf(t) || {}; return `<option value="${esc(t.id)}" ${t.id === tid ? 'selected' : ''}>${esc(o.no || '')} · ${esc(t.name)}（${esc(t.status)}）</option>`; }).join('')}</select>`
-    : '';
-  const sel = $('#stuTask');
-  if (sel) sel.onchange = () => { studioSetTask(sel.value); studio.msgs = {}; renderStudio(view); };
-
-  if (!tid) {
-    view.innerHTML = `<div class="empty"><b>还没有任务可分镜</b>先到「订单」新建订单（交付物会自动拆成任务），再回生成台一键成片。<div class="row" style="justify-content:center;margin-top:12px"><button class="btn primary" id="stuGoOrders">去订单页</button></div></div>`;
-    $('#stuGoOrders', view).onclick = () => go('orders');
-    return;
+  let tid = studioPickTask();
+  if (!tid && !state.tasks.length) {
+    // 没有订单任务：直接开一条自由分镜，生成台不依赖订单也能用
+    const sb0 = newFreeStoryboard();
+    state.freeStoryboards.push(sb0);
+    studioSetTask(sb0.id);
+    saveState();
+    tid = sb0.id;
   }
-  const t = taskById(tid);
-  const o = orderOf(t) || {};
-  const hadSb = !!(t.storyboard && typeof t.storyboard === 'object');
-  const sb = ensureStoryboard(t, o);
-  if (!hadSb) saveState();
+  const target = tid ? studioTarget(tid) : null;
+  if (!target) { view.innerHTML = '<div class="empty">生成台加载失败，请刷新</div>'; return; }
+  const isFree = target.kind === 'free';
+  const t = isFree ? null : target.t;
+  const o = isFree ? {} : (orderOf(t) || {});
+  let sb;
+  if (isFree) {
+    sb = normalizeStoryboard(target.sb, null, {});
+  } else {
+    const hadSb = !!(t.storyboard && typeof t.storyboard === 'object');
+    sb = ensureStoryboard(t, o);
+    if (!hadSb) saveState();
+  }
+
+  const taskOpts = state.tasks.map(x => { const ox = orderOf(x) || {}; return `<option value="${esc(x.id)}" ${x.id === tid ? 'selected' : ''}>${esc(ox.no || '')} · ${esc(x.name)}（${esc(x.status)}）</option>`; }).join('');
+  const freeOpts = (state.freeStoryboards || []).map(x => `<option value="${esc(x.id)}" ${x.id === tid ? 'selected' : ''}>自由分镜 · ${esc(x.theme || x.title || '未命名')}（${(x.shots || []).length} 镜）</option>`).join('');
+  $('#topActions').innerHTML = `<select class="input" id="stuTask" style="width:auto;max-width:440px">${taskOpts}${freeOpts ? `<optgroup label="自由分镜（不绑定订单）">${freeOpts}</optgroup>` : ''}</select><button class="btn" id="stuNewFree">＋ 新建自由分镜</button>`;
+  const sel = $('#stuTask');
+  if (sel) sel.onchange = () => { studioSetTask(sel.value); studio.msgs = {}; studio.busyShot = {}; renderStudio(view); };
+  $('#stuNewFree').onclick = () => {
+    const x = newFreeStoryboard();
+    state.freeStoryboards.push(x);
+    studioSetTask(x.id); studio.msgs = {}; studio.busyShot = {};
+    saveState(); renderStudio(view);
+    toast('已新建自由分镜');
+  };
+
   const adapters = availableAdapters(state);
   if (!sb.imageChannel || !adapters.some(a => a.id === sb.imageChannel)) sb.imageChannel = adapters[0] ? adapters[0].id : 'comfyui';
   const guideModel = studio.guideModel || sb.model;
@@ -1148,8 +1180,11 @@ function renderStudio(view) {
     <div class="stack studio">
       <div class="card">
         <div class="spread">
-          <h3 style="margin:0">项目输入 <small>${esc(o.no || '')} · ${esc(t.name)}</small></h3>
-          <span class="hint">${llmConfigured(state) ? 'DeepSeek 已配置：' + esc(llm.model) : 'DeepSeek 未配置 Key'}</span>
+          <h3 style="margin:0">项目输入 <small>${isFree ? '自由分镜 · 不绑定订单，自动保存' : esc(o.no || '') + ' · ' + esc(t.name)}</small></h3>
+          <span class="row">
+            ${isFree ? '<button class="btn sm ghost" id="sbDelFree">删除此分镜</button>' : ''}
+            <span class="hint">${llmConfigured(state) ? 'DeepSeek 已配置：' + esc(llm.model) : 'DeepSeek 未配置 Key'}</span>
+          </span>
         </div>
         <div class="form-grid mt12">
           <div class="field"><label>主题 / 产品</label><input class="input" id="sbTheme" value="${esc(sb.theme)}" placeholder="如：便携咖啡杯 / 夏日防晒衣" /></div>
@@ -1272,6 +1307,16 @@ function renderStudio(view) {
     const b = e.target.closest('button');
     if (!b) return;
 
+    if (b.id === 'sbDelFree') {
+      const ok = await confirmModal('删除自由分镜', `删除「${sb.theme || sb.title || '未命名'}」（${sb.shots.length} 镜）？删除后不可恢复。`, '删除', true);
+      if (!ok) return;
+      state.freeStoryboards = (state.freeStoryboards || []).filter(x => x.id !== sb.id);
+      if (studio.taskId === sb.id) studio.taskId = null;
+      studio.msgs = {}; studio.busyShot = {};
+      saveState(); renderStudio(view);
+      toast('已删除自由分镜');
+      return;
+    }
     if (b.id === 'sbAddShot') {
       sb.shots.push(newShot({ dur: 4 }));
       sb.updatedAt = nowISO(); saveState(); renderStudio(view);
@@ -1343,7 +1388,10 @@ function renderStudio(view) {
     const s = idx >= 0 ? sb.shots[idx] : null;
     if (!s) return;
 
-    if (b.dataset.shImg) { await generateShotImage(view, t, o, sb, s); return; }
+    if (b.dataset.shImg) {
+      await generateShotImage(view, isFree ? { name: sb.theme || sb.title || '未命名' } : t, isFree ? { no: '自由创作' } : o, sb, s);
+      return;
+    }
     if (b.dataset.shPick) {
       const a = await pickAssetModal();
       if (!a) return;
