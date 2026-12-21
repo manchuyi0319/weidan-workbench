@@ -37,7 +37,7 @@ async function fetchBuffer(url, { range = null, accept = 'application/octet-stre
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
-    const headers = { 'User-Agent': 'weidan-verify', Accept: accept };
+    const headers = { 'User-Agent': 'weidan-verify', Accept: accept, 'Cache-Control': 'no-cache' };
     if (range) headers.Range = range;
     const res = await fetch(url, { redirect: 'follow', headers, signal: ctrl.signal });
     const buf = Buffer.from(await res.arrayBuffer());
@@ -129,7 +129,8 @@ function extractWithTar(zipPath, destDir) {
 async function main() {
   console.log(`校验 Release ${tag}（${SLUG}）\n`);
 
-  const apiRes = await fetchBuffer(`https://api.github.com/repos/${SLUG}/releases/tags/${tag}`, { accept: 'application/vnd.github+json', timeoutMs: 60000 });
+  // 加 cb 防缓存：GitHub API 未认证 GET 可能命中 CDN 缓存（替换资产后仍返回旧列表）
+  const apiRes = await fetchBuffer(`https://api.github.com/repos/${SLUG}/releases/tags/${tag}?cb=${Date.now()}`, { accept: 'application/vnd.github+json', timeoutMs: 60000 });
   if (apiRes.status !== 200) throw new Error(`读取 Release ${tag} 失败（HTTP ${apiRes.status}）：${apiRes.buf.toString('utf8').slice(0, 200)}`);
   const rel = JSON.parse(apiRes.buf.toString('utf8'));
   const assets = Array.isArray(rel.assets) ? rel.assets : [];
