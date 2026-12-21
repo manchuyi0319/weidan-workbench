@@ -92,7 +92,7 @@ export function emptyState() {
         { id: 'jimeng', name: '即梦', url: 'https://jimeng.jianying.com' },
         { id: 'kling', name: '可灵', url: 'https://klingai.kuaishou.com' },
       ],
-      comfy: { loraStrength: 0.8, steps: 25, defaultWidth: 1024, defaultHeight: 1024 },
+      comfy: { loraStrength: 0.8, steps: 25, defaultWidth: 1024, defaultHeight: 1024, i2iDenoise: 0.75 },
       api: {
         enabled: false, name: '云端 API', method: 'POST', url: '', headers: '',
         bodyTemplate: '{"prompt":"{{prompt}}","negative_prompt":"{{negative}}","width":{{width}},"height":{{height}},"n":{{count}}}',

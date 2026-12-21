@@ -660,3 +660,25 @@ pre.box {
 .ov-film b { font-family: var(--serif); font-size: 18px; letter-spacing: .01em; }
 .ov-film span { font-size: 13px; color: var(--muted); }
 .ov-film .btn { white-space: nowrap; }
+
+/* —— 产品参考图（一致性锚点） —— */
+#sbRefCard { border-color: var(--line-strong); background: linear-gradient(180deg, #fffdf8 0%, #fbf5ea 100%); }
+.ref-strip { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+.ref-item { width: 132px; border: 1px solid var(--line); border-radius: 10px; background: #fffdf8; overflow: hidden; box-shadow: 0 1px 2px rgba(33, 29, 24, 0.04); }
+.ref-thumb { width: 100%; height: 132px; background: #efe8da; display: grid; place-items: center; cursor: zoom-in; overflow: hidden; }
+.ref-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.ref-thumb .ph { color: var(--muted); font-size: 12px; }
+.ref-cap { display: flex; align-items: center; justify-content: space-between; padding: 4px 4px 4px 10px; font-family: var(--mono); font-size: 12px; color: var(--accent); border-top: 1px solid var(--line); }
+.ref-cap b { letter-spacing: 0.03em; }
+.ref-cap .btn { padding: 1px 7px; }
+
+/* —— 图文成品 —— */
+.graphic-strip { display: flex; flex-wrap: wrap; gap: 12px; }
+.graphic-item { width: 150px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.graphic-thumb { width: 150px; height: 150px; padding: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #f1ebde; cursor: zoom-in; }
+.graphic-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.graphic-cap { display: flex; align-items: center; gap: 4px; min-width: 0; }
+.graphic-cap .ell { flex: 1; min-width: 0; font-size: 12px; color: var(--muted); }
+.graphic-ver { width: 100%; justify-content: center; padding: 4px 6px; font-size: 12px; }
+.gr-preview-wrap { margin: 0 auto; overflow: hidden; border: 1px solid var(--line); border-radius: 10px; box-shadow: 0 10px 30px -18px rgba(0, 0, 0, 0.4); background: #fff; }
+.ell { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

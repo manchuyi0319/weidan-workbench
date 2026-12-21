@@ -4,8 +4,10 @@ import { comfy } from './adapters/comfyui.js';
 import { suggestInbox, nextVersionNo } from './adapters/inbox.js';
 import { adapterById, availableAdapters } from './adapters/registry.js';
 import { llmConfigured, llmCfg, writeStoryboard, polishShotPrompt, testConnection } from './adapters/llm.js';
-import { ASPECTS, aspectSize, newShot, ensureStoryboard, totalDur, storyboardText, normalizeStoryboard, newFreeStoryboard } from './storyboard.js';
-import { VIDEO_MODELS, modelInfo, guideOf, compileShot, compileStoryboard, lintPrompt } from './prompt-guides.js';
+import { ASPECTS, aspectSize, newShot, ensureStoryboard, totalDur, storyboardText, normalizeStoryboard, newFreeStoryboard, newGraphic } from './storyboard.js';
+import { VIDEO_MODELS, modelInfo, guideOf, compileShot, compileStoryboard, lintPrompt, modelDuration } from './prompt-guides.js';
+import { GRAPHIC_TEMPLATES, graphicTemplate, buildGraphicHtml, splitBullets } from './graphic-layout.js';
+import { maxDurFor, planVideoSegments as planSegments, compileSegmentPrompts } from './video-plan.js';
 import {
   VIDEO_PROVIDERS, API_STYLES, providerDef, videoCfg, videoReady, readyProviders,
   pickVideoProvider, fitParams, validateVideoConfig, generateVideo,
@@ -980,6 +982,11 @@ const studio = {
   guideModel: '',
   busyShot: {},
   msgs: {},
+  busyRef: false,
+  refMsg: '',
+  busyGraphic: false,
+  graphicMsg: '',
+  graphicPreview: null, // { url, w, h, name }
 };
 
 /** 生成台选中项：订单任务（task）或自由分镜（free），id 统一存在 studio.taskId */
@@ -1070,12 +1077,14 @@ function shotCardHtml(sb, s, i) {
           <button class="btn sm" data-sh-polish="${esc(s.id)}" ${busy ? 'disabled' : ''}>DeepSeek 优化</button>
           <button class="btn sm ghost" data-sh-copy="${esc(s.id)}">复制</button>
         </div>
-        <div class="field"><label>参考图 <span class="hint">（产品/主体，给 @图1 用）</span></label>
-          <div class="row">
+        <div class="field"><label>参考图 <span class="hint">（${sb.refs && sb.refs.length ? '当前统一用上方「产品参考图」@图1…' : '产品/主体，给 @图1 用'}）</span></label>
+          ${sb.refs && sb.refs.length
+            ? '<span class="hint">本镜已跟随产品参考图（提示词 @图1…），不需要单独选</span>'
+            : `<div class="row">
             ${refThumb ? `<span class="mini-thumb" ${s.ref.path ? `data-ref-preview="${esc(s.ref.path)}"` : ''}><img src="${esc(refThumb)}" alt="" /></span>` : '<span class="hint">未选</span>'}
             <button class="btn sm" data-sh-pick="${esc(s.id)}">从素材库选</button>
             ${s.ref ? `<button class="btn sm ghost" data-sh-unref="${esc(s.id)}">移除</button>` : ''}
-          </div>
+          </div>`}
         </div>
         ${s.ref ? `<input class="input" data-f="refNote" placeholder="参考图用途：如保持杯身颜色和磨砂质感，不沿用原图背景" value="${esc(s.refNote)}" />` : ''}
       </div>
@@ -1148,17 +1157,36 @@ async function ensureComfyStarted(onStatus) {
   }
 }
 
-/** 生成（或复用）一镜的分镜图，返回 s.frame */
+/** 读取产品参考图（sb.refs）为 dataURL（视频模型参考素材按上传顺序对应 @图1…） */
+async function loadSbRefDataUrls(sb, max = 8) {
+  const refs = ((sb && sb.refs) || []).filter(r => r && r.path);
+  const out = [];
+  for (const r of refs.slice(0, max)) {
+    const f = await FSA.readFileAt(ws.handle, r.path);
+    out.push({ dataUrl: await fileToDataUrl(f), path: r.path, role: 'reference_image' });
+  }
+  return out;
+}
+
+/** 生成（或复用）一镜的分镜图，返回 s.frame（有产品参考图 + 本机 ComfyUI 时走图生图，保持产品一致） */
 async function ensureShotFrame(t, o, sb, s, onStatus) {
   if (s.frame && s.frame.path) return s.frame;
   if (ws.status !== 'granted' || !ws.handle) throw new Error('先连接工作区文件夹（设置 → 工作区）');
-  const prompt = shotImagePrompt(sb, s);
-  if (!prompt) throw new Error('镜头还没填「画面」或「生图提示词」');
+  const prompt0 = shotImagePrompt(sb, s);
+  if (!prompt0) throw new Error('镜头还没填「画面」或「生图提示词」');
   const adp = adapterById(sb.imageChannel || 'comfyui');
   const { width, height } = aspectSize(sb.aspect);
   if (adp.id === 'comfyui') await ensureComfyStarted(onStatus);
+  // 产品参考图做 img2img 起点：画面按镜头描述变，产品外观沿用参考图（ComfyUI 通道）
+  const ref0 = ((sb.refs || []).filter(r => r && r.path))[0];
+  let initImage = '';
+  if (ref0 && adp.id === 'comfyui') {
+    try { initImage = await fileToDataUrl(await FSA.readFileAt(ws.handle, ref0.path)); } catch (e) { initImage = ''; }
+  }
+  const prompt = initImage ? `${prompt0}，保持参考图中的产品外形、颜色、材质与结构一致` : prompt0;
   const results = await adp.generate({
     state, prompt, negative: '水印, 文字变形, 乱码文字, 多余手指, 低清晰度', width, height, count: 1,
+    initImage: initImage || undefined,
     onStatus: onStatus || (() => {}),
   });
   const r0 = results && results[0];
@@ -1222,7 +1250,11 @@ async function ensureShotVideo(sb, s, idx, opts = {}) {
   if (s.video && s.video.path && s.video.prompt === prompt && s.video.provider === providerId) return s.video;
   const images = [];
   try {
-    if (s.frame && s.frame.path) {
+    const refs = (sb.refs || []).filter(r => r && r.path);
+    if (refs.length) {
+      // 有一致性锚点（产品参考图）：所有镜都引用同一批参考图，不再靠各自的分镜图
+      images.push(...(await loadSbRefDataUrls(sb)));
+    } else if (s.frame && s.frame.path) {
       images.push({ dataUrl: await fileToDataUrl(await FSA.readFileAt(ws.handle, s.frame.path)), role: 'first_frame' });
     } else if (s.ref && s.ref.path) {
       images.push({ dataUrl: await fileToDataUrl(await FSA.readFileAt(ws.handle, s.ref.path)), role: 'reference_image' });
@@ -1291,18 +1323,34 @@ function voiceName(id) { const v = VOICE_LIST.find(x => x.id === id); return v ?
 
 function filmModeLabel(m) {
   return ({
-    frames: '分镜图 + 运镜（本地免费）',
+    frames: '分镜图 + 运镜（本地免费预演）',
     shots: '逐镜 AI 视频（线上 API 计费）',
-    whole: '整片 AI 视频直出（线上 API 计费）',
+    whole: '整片 AI 视频直出（推荐 · 超上限自动分段）',
   })[m] || m;
 }
 
-/** 本次成片走哪条路：分镜指定 → 全局默认 → 自动（有已启用视频平台就走逐镜视频，否则本地分镜图运镜） */
+/** 本次成片走哪条路：分镜指定 → 全局默认 → 自动（有已启用视频平台就走整片直出，否则本地分镜图运镜预演） */
 function resolveFilmMode(sb, st) {
   const pl = (st || state).settings.gen.pipeline;
   const want = sb.videoMode || pl.mode || 'auto';
   if (want === 'frames' || want === 'shots' || want === 'whole') return want;
-  return pickVideoProvider(st || state, sb) ? 'shots' : 'frames';
+  return pickVideoProvider(st || state, sb) ? 'whole' : 'frames';
+}
+
+/** 单次视频生成时长上限：模型规范与所选平台取更严的一个（HappyWan 45s / MAGI-2 30s / Seedance·Muse 15s） */
+function videoMaxDur(sb, providerId) {
+  const pid = providerId || pickVideoProvider(state, sb) || '';
+  const pd = providerDef(pid) || {};
+  return maxDurFor(sb.model || 'happywan', pd.maxDur);
+}
+
+/**
+ * 整片直出分段计划：镜头按顺序装段，每段合计 ≤ 单次上限。
+ * ≤ 上限时只有 1 段（一次出整条）；超过才切成多段，每段仍引用同一张产品参考图，最后 ffmpeg 拼接。
+ * 实现在 video-plan.js（纯函数，可单测）。
+ */
+function planVideoSegments(sb, providerId) {
+  return planSegments(sb, videoMaxDur(sb, providerId));
 }
 
 /** 由景别/运镜文字推断分镜图运镜方式 */
@@ -1405,18 +1453,30 @@ async function runOneClick(view, { isFree, t, o, sb }) {
     if (!sb.shots.length) throw new Error('分镜为空，无法成片');
 
     // 线上视频计费确认（只问一次）
+    let wholeSegs = null;
     if (mode === 'shots' || mode === 'whole') {
       const def = providerDef(providerId) || {};
       if (mode === 'whole') {
-        const want = Math.round(sb.shots.reduce((a, s) => a + (Number(s.dur) || 4), 0));
-        if (want > (def.maxDur || 30)) throw new Error(`${def.name || providerId} 整片直出最长 ${def.maxDur || 30} 秒，当前分镜合计 ${want} 秒：请缩短目标时长，或改用「逐镜 AI 视频」/「分镜图 + 运镜」`);
+        wholeSegs = planVideoSegments(sb, providerId);
+        const want = wholeSegs.reduce((a, g) => a + g.dur, 0);
+        const maxD = videoMaxDur(sb, providerId);
+        const nRef = ((sb.refs || []).filter(r => r && r.path)).length;
+        const ok = await confirmModal(
+          '用线上视频模型整片直出？',
+          `将调用 ${def.name || providerId}（${def.vendor || ''}）${wholeSegs.length > 1 ? `分 ${wholeSegs.length} 段生成（单段上限 ${maxD}s，合计约 ${want}s），再由本地 ffmpeg 拼接` : `一次生成 1 段整片视频（约 ${want}s，模型单次上限 ${maxD}s）`}；` +
+          (nRef ? `每段引用 ${nRef} 张产品参考图（@图1）锁定产品一致。` : '⚠ 还没选产品参考图：产品一致性没有保障（建议先在上方「产品参考图」选/生成一张）。') +
+          '将消耗你平台账户额度（按平台计费规则扣费）。本地字幕、合成不产生费用。继续？',
+          '开始生成'
+        );
+        if (!ok) { studio.pipeline = null; renderStudio(view); return; }
+      } else {
+        const ok = await confirmModal(
+          '用线上视频模型逐镜生成？',
+          `将调用 ${def.name || providerId}（${def.vendor || ''}）生成 ${sb.shots.length} 段镜头视频，消耗你平台账户额度（按平台计费规则扣费）。本地配音、字幕、合成不产生费用。继续？`,
+          '开始生成'
+        );
+        if (!ok) { studio.pipeline = null; renderStudio(view); return; }
       }
-      const ok = await confirmModal(
-        mode === 'whole' ? '用线上视频模型整片直出？' : '用线上视频模型逐镜生成？',
-        `将调用 ${def.name || providerId}（${def.vendor || ''}）生成${mode === 'whole' ? ' 1 段整片视频' : ` ${sb.shots.length} 段镜头视频`}，消耗你平台账户额度（按平台计费规则扣费）。本地配音、字幕、合成不产生费用。继续？`,
-        '开始生成'
-      );
-      if (!ok) { studio.pipeline = null; renderStudio(view); return; }
     }
 
     const taskLabel = isFree ? { name: sb.theme || sb.title || '未命名' } : t;
@@ -1468,22 +1528,58 @@ async function runOneClick(view, { isFree, t, o, sb }) {
       }
     } else if (mode === 'whole') {
       const pname = (providerDef(providerId) || {}).name || providerId;
-      step(`整片 AI 视频生成中（${pname}）…`, 50);
-      const prompt = compileStoryboard(sb.model, sb);
-      const wantDur = Math.round(sb.shots.reduce((a, s) => a + (Number(s.dur) || 4), 0));
-      const r = await generateVideo({
-        state, providerId, prompt, images: [], duration: wantDur, aspect: sb.aspect, resolution: pl.resolution,
-        audio: true, signal: pipe.abort.signal, pollMs: 5000,
-        onStatus: (txt) => step('整片：' + txt, undefined, false),
-      });
-      const dir = `素材库/视频/${safeName(orderLabel.no)}_${safeName(taskLabel.name)}`;
-      const fname = `${safeName(taskLabel.name)}_整片_${Date.now().toString(36)}.mp4`;
-      const rel = `${dir}/${fname}`;
-      await FSA.writeFileAt(ws.handle, rel, new Blob([r.blob], { type: 'video/mp4' }));
-      let info = { duration: r.duration, hasAudio: true };
-      try { info = await probeMedia(FSA.nativePath(ws.handle, rel), pl.ffmpegPath || ''); } catch (e) {}
-      wholeFilm = { path: rel, provider: providerId, dur: Number(info.duration) || r.duration || wantDur, hasAudio: info.hasAudio !== false };
-      step(`整片视频完成（${wholeFilm.dur.toFixed(1)}s）`, 78);
+      const segsPlan = wholeSegs || planVideoSegments(sb, providerId);
+      const refCount = (sb.refs || []).filter(r => r && r.path).length;
+      let refImages = [];
+      if (refCount) {
+        try { refImages = await loadSbRefDataUrls(sb); } catch (e) { throw new Error('读取产品参考图失败：' + (e.message || e)); }
+      }
+      const oldSegs = Array.isArray(sb.videoSegments) ? sb.videoSegments : [];
+      const segData = [];
+      const segLabel = (i) => `整片段 ${i + 1}/${segsPlan.length}`;
+      const segPct = (i) => 48 + Math.round(32 * i / Math.max(1, segsPlan.length));
+      for (let i = 0; i < segsPlan.length; i++) {
+        const seg = segsPlan[i];
+        const prompt = compileSegmentPrompts(sb, [seg])[0];
+        const prev = oldSegs[i];
+        if (prev && prev.path && prev.prompt === prompt && prev.provider === providerId && Math.round(Number(prev.dur) || 0) === seg.dur) {
+          try {
+            await FSA.readFileAt(ws.handle, prev.path);
+            segData.push(prev);
+            step(`${segLabel(i)} 已有，跳过`, segPct(i + 1), false);
+            continue;
+          } catch (e) { /* 旧片段文件没了就重出 */ }
+        }
+        step(`${segLabel(i)} AI 视频生成中（${pname} · ${seg.dur}s${refCount ? ' · 带 ' + refCount + ' 张参考图' : ''}）…`, segPct(i), false);
+        const r = await generateVideo({
+          state, providerId, prompt, images: refImages, duration: seg.dur, aspect: sb.aspect, resolution: pl.resolution,
+          audio: true, signal: pipe.abort.signal, pollMs: 5000,
+          onStatus: (txt) => step(`${segLabel(i)}：${txt}`, undefined, false),
+        });
+        const dir = `素材库/视频/${safeName(orderLabel.no)}_${safeName(taskLabel.name)}`;
+        const fname = `${safeName(taskLabel.name)}_整片_段${i + 1}_${Date.now().toString(36)}.mp4`;
+        const rel = `${dir}/${fname}`;
+        await FSA.writeFileAt(ws.handle, rel, new Blob([r.blob], { type: 'video/mp4' }));
+        let info = { duration: r.duration, hasAudio: true };
+        try { info = await probeMedia(FSA.nativePath(ws.handle, rel), pl.ffmpegPath || ''); } catch (e) {}
+        const sd = {
+          path: rel, provider: providerId, model: videoCfg(state, providerId).model,
+          dur: Math.round((Number(info.duration) || r.duration || seg.dur) * 100) / 100,
+          hasAudio: info.hasAudio !== false, prompt, fromShot: seg.shots[0] ? seg.shots[0].id : '', toShot: seg.shots[seg.shots.length - 1] ? seg.shots[seg.shots.length - 1].id : '',
+          at: nowISO(),
+        };
+        segData.push(sd);
+        step(`${segLabel(i)} 完成（${sd.dur.toFixed(1)}s）`, segPct(i + 1));
+      }
+      sb.videoSegments = segData;
+      sb.updatedAt = nowISO();
+      saveState();
+      wholeFilm = {
+        baseVideos: segData.map(x => x.path),
+        dur: segData.reduce((a, x) => a + (Number(x.dur) || 0), 0),
+        hasAudio: segData.some(x => x.hasAudio !== false),
+        segments: segData.length,
+      };
     }
 
     // 4. 合成成片
@@ -1503,7 +1599,15 @@ async function runOneClick(view, { isFree, t, o, sb }) {
     const keepAudio = pl.keepNativeAudio !== false;
     let shotsSpec;
     if (mode === 'whole') {
-      shotsSpec = sb.shots.map((s) => ({ kind: 'image', path: '', dur: Math.max(0.2, Number(s.dur) || 4), subtitle: s.subtitle || '' }));
+      // 字幕时间轴按分段归属：多段时每段用自己的实际时长，段内镜头按权重分配（assemble.js 按 segIndex 归组）
+      const segsForMap = wholeSegs || planVideoSegments(sb, providerId);
+      const shotSeg = new Map();
+      segsForMap.forEach((g, gi) => g.shots.forEach((sh) => shotSeg.set(sh.id, gi)));
+      shotsSpec = sb.shots.map((s) => ({
+        kind: 'image', path: '', dur: Math.max(0.2, Number(s.dur) || 4),
+        subtitle: pl.subtitle && pl.subtitle.enabled !== false ? (s.subtitle || '') : '',
+        segIndex: shotSeg.get(s.id) || 0,
+      }));
     } else {
       shotsSpec = sb.shots.map((s) => {
         const dur = Math.max(0.2, Number(s.dur) || 4);
@@ -1518,7 +1622,7 @@ async function runOneClick(view, { isFree, t, o, sb }) {
     }
     const spec = {
       outPath: outAbs, coverPath: coverAbs, width, height, fps: 30,
-      baseVideo: wholeFilm ? FSA.nativePath(ws.handle, wholeFilm.path) : null,
+      baseVideos: wholeFilm && wholeFilm.baseVideos ? wholeFilm.baseVideos.map(p => FSA.nativePath(ws.handle, p)) : null,
       shots: shotsSpec,
       subtitles: { enabled: pl.subtitle ? pl.subtitle.enabled !== false : true, scale: Number(pl.subtitle && pl.subtitle.scale) || 1, position: (pl.subtitle && pl.subtitle.position) || 'bottom', color: (pl.subtitle && pl.subtitle.color) || 'white' },
       label: { enabled: pl.aiLabel !== false, text: pl.aiLabelText || '内容由AI生成' },
@@ -1544,6 +1648,8 @@ async function runOneClick(view, { isFree, t, o, sb }) {
       provider: mode === 'frames' ? '' : ((providerDef(providerId) || {}).name || providerId),
       aiLabel: pl.aiLabel !== false ? (pl.aiLabelText || '内容由AI生成') : '',
       voiceEngine: usedVoiceEngine, shots: nShots,
+      refs: (sb.refs || []).filter(r => r && r.path).length,
+      segments: wholeFilm && wholeFilm.segments ? wholeFilm.segments : undefined,
     };
     const film = { rel: outRel, cover: coverRel, thumb, dur: Number(result && result.duration) || 0, at: nowISO(), meta: Object.assign({}, meta) };
     if (!isFree) {
@@ -1615,6 +1721,170 @@ async function coverSizeSafe(rel) {
   try { const f = await FSA.readFileAt(ws.handle, rel); return f.size || 0; } catch (e) { return 0; }
 }
 
+/* ---------- 产品参考图（一致性锚点） ---------- */
+
+function setRefMsg(view, text, cls = '') {
+  studio.refMsg = { text, cls };
+  const el = view && $('#sbRefMsg', view);
+  if (el) { el.textContent = text; el.className = 'gen-status ' + (cls || ''); }
+}
+
+/** 生成一张干净的产品底图（本机 ComfyUI + 观澜 / 云端出图通道），存 素材库/产品图/ 并设为 @图N */
+async function generateProductRef(view, sb) {
+  if (studio.busyRef) return;
+  if (ws.status !== 'granted' || !ws.handle) { toast('先连接工作区文件夹', true); return; }
+  const adp = adapterById(sb.imageChannel || 'comfyui');
+  studio.busyRef = true;
+  setRefMsg(view, '准备生成产品底图…', '');
+  const oldBtn = view && $('#sbRefGen', view);
+  if (oldBtn) oldBtn.disabled = true;
+  try {
+    if (adp.id === 'comfyui') await ensureComfyStarted((txt) => setRefMsg(view, txt, ''));
+    const theme = (sb.theme || '').trim() || (sb.title || '').trim() || '产品';
+    const sell = String(sb.selling || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    const prompt = `电商产品底图：${theme}${sell ? '，' + sell : ''}；单个产品居中完整展示，浅米色纯色影棚背景，柔和自然光，材质与细节真实清晰，画面干净，无文字，无道具，无人物，写实商业摄影`;
+    const { width, height } = aspectSize('1:1');
+    const results = await adp.generate({
+      state, prompt, negative: '水印, 文字, 文字变形, 乱码文字, 多余手指, 低清晰度, 多个产品, 杂物',
+      width, height, count: 1, onStatus: (txt) => setRefMsg(view, txt || '生成中…', ''),
+    });
+    const r0 = results && results[0];
+    if (!r0 || !r0.blob) throw new Error('通道没有返回图片');
+    const ext = (r0.ext || 'png').toLowerCase();
+    const fname = `${safeName(theme)}_底图_${Date.now().toString(36)}.${ext}`;
+    const rel = `素材库/产品图/${fname}`;
+    await FSA.writeFileAt(ws.handle, rel, r0.blob);
+    let thumb = '';
+    try { thumb = await FSA.makeThumb(new File([r0.blob], fname, { type: r0.blob.type || ('image/' + (ext === 'jpg' ? 'jpeg' : ext)) }), 480); } catch (e) { thumb = ''; }
+    if (!Array.isArray(sb.refs)) sb.refs = [];
+    sb.refs.push({ path: rel, thumb, name: fname });
+    sb.updatedAt = nowISO();
+    studio.busyRef = false;
+    setRefMsg(view, `产品底图已生成并设为 @图${sb.refs.length}（${rel}）`, 'ok');
+    saveState();
+    renderStudio(view);
+    toast('产品底图已生成，已设为产品参考图');
+  } catch (err) {
+    studio.busyRef = false;
+    setRefMsg(view, '生成失败：' + ((err && err.message) || err), 'err');
+    const b2 = view && $('#sbRefGen', view); if (b2) b2.disabled = false;
+    toast('生成产品底图失败：' + ((err && err.message) || err), true);
+  }
+}
+
+/* ---------- 图文成品（排版导出 / 入库） ---------- */
+
+function setGrMsg(view, text, cls = '') {
+  studio.graphicMsg = { text, cls };
+  const el = view && $('#grMsg', view);
+  if (el) { el.textContent = text; el.className = 'gen-status ' + (cls || ''); }
+}
+
+async function graphicImageDataUrl(sb) {
+  const g = sb.graphic || {};
+  const pick = (g.image && g.image.path) ? g.image : (((sb.refs || []).filter(r => r && r.path))[0] || null);
+  if (!pick) return '';
+  try { return await fileToDataUrl(await FSA.readFileAt(ws.handle, pick.path)); } catch (e) { return ''; }
+}
+
+async function buildGraphicFor(sb) {
+  const g = sb.graphic || newGraphic();
+  const tpl = graphicTemplate(g.template);
+  const imgUrl = await graphicImageDataUrl(sb);
+  return buildGraphicHtml(tpl.id, g, imgUrl, { selling: sb.selling || '', theme: sb.theme || '' });
+}
+
+function openHtmlPreviewModal(built, title) {
+  const maxW = 860, maxH = 640;
+  const sc = Math.min(1, maxW / built.width, maxH / built.height);
+  const m = modalOpen(`
+    <h2>${esc(title || '成品预览')} <small>${built.width}×${built.height} · ${esc(built.name)}</small></h2>
+    <div class="modal-sub">文字与版式全部由程序渲染；导出 PNG 用右上角 / 卡片上的「导出成品图」</div>
+    <div class="gr-preview-wrap" style="width:${Math.round(built.width * sc)}px;height:${Math.round(built.height * sc)}px">
+      <iframe id="grPreviewFrame" style="width:${built.width}px;height:${built.height}px;transform:scale(${sc});transform-origin:top left;border:0;pointer-events:none"></iframe>
+    </div>
+    <div class="modal-actions"><button class="btn" id="grPvClose">关闭</button></div>`, true);
+  const f = $('#grPreviewFrame', m);
+  if (f) f.srcdoc = built.html;
+  const c = $('#grPvClose', m);
+  if (c) c.onclick = () => modalClose();
+}
+
+async function previewGraphic(view, sb) {
+  if (ws.status !== 'granted' || !ws.handle) { toast('先连接工作区文件夹', true); return; }
+  try {
+    const built = await buildGraphicFor(sb);
+    openHtmlPreviewModal(built, '图文成品预览');
+  } catch (err) { toast('预览失败：' + ((err.message) || err), true); }
+}
+
+async function exportGraphic(view, sb, { isFree, t, o }) {
+  if (studio.busyGraphic) return;
+  if (ws.status !== 'granted' || !ws.handle) { toast('先连接工作区文件夹', true); return; }
+  const native = typeof window !== 'undefined' && window.wbNative && window.wbNative.renderHtml;
+  if (!native) { setGrMsg(view, '导出成品图需要桌面客户端（Windows 版）', 'err'); toast('导出成品图需要 Windows 桌面客户端', true); return; }
+  studio.busyGraphic = true;
+  setGrMsg(view, '排版渲染中…', '');
+  const oldBtn = view && $('#sbGrExport', view);
+  if (oldBtn) oldBtn.disabled = true;
+  try {
+    const built = await buildGraphicFor(sb);
+    const r = await window.wbNative.renderHtml({ html: built.html, width: built.width, height: built.height });
+    if (!r || !r.ok) throw new Error((r && r.error) || '渲染失败');
+    const bytes = (r.bytes instanceof Uint8Array) ? r.bytes : new Uint8Array(r.bytes || []);
+    if (!bytes.length) throw new Error('渲染结果为空');
+    const label = isFree ? (sb.theme || sb.title || '自由创作') : `${(o && o.no) || '未编号'}_${t.name}`;
+    const fname = `${safeName(built.name)}_${Date.now().toString(36)}.png`;
+    const rel = `素材库/图文/${safeName(label)}/${fname}`;
+    const blob = new Blob([bytes], { type: 'image/png' });
+    await FSA.writeFileAt(ws.handle, rel, blob);
+    let thumb = '';
+    try { thumb = await FSA.makeThumb(new File([blob], fname, { type: 'image/png' }), 480); } catch (e) { thumb = ''; }
+    sb.graphics = Array.isArray(sb.graphics) ? sb.graphics : [];
+    sb.graphics.unshift({ path: rel, thumb, name: fname, template: built.id, tplName: built.name, w: built.width, h: built.height, at: nowISO() });
+    sb.updatedAt = nowISO();
+    studio.busyGraphic = false;
+    setGrMsg(view, `已导出：${rel}（${built.width}×${built.height}，${Math.round(bytes.length / 1024)} KB）`, 'ok');
+    saveState();
+    renderStudio(view);
+    toast('成品图已导出');
+  } catch (err) {
+    studio.busyGraphic = false;
+    setGrMsg(view, '导出失败：' + ((err && err.message) || err), 'err');
+    const b2 = view && $('#sbGrExport', view); if (b2) b2.disabled = false;
+    toast('导出失败：' + ((err && err.message) || err), true);
+  }
+}
+
+/** 把已导出的图文成品入库成订单任务的新版本（订单交付/<单号>/<任务>/vN/） */
+async function versionGraphic(view, { t, o, sb }, idx) {
+  if (!t || !o) return;
+  const it = (sb.graphics || [])[idx];
+  if (!it) return;
+  try {
+    const f = await FSA.readFileAt(ws.handle, it.path);
+    const blob = (f instanceof Blob) ? f : new Blob([f], { type: 'image/png' });
+    const verNo = nextVersionNo(t);
+    const relDir = `订单交付/${safeName(o.no)}/${safeName(t.name)}/v${verNo}`;
+    const stem = `${safeName(o.no)}_${safeName(t.name)}_${safeName(it.tplName || '图文')}_v${verNo}`;
+    const rel = `${relDir}/${stem}.png`;
+    await FSA.writeFileAt(ws.handle, rel, blob);
+    let thumb = '';
+    try { thumb = await FSA.makeThumb(new File([blob], stem + '.png', { type: 'image/png' }), 480); } catch (e) { thumb = ''; }
+    const meta = { ai: true, mode: 'graphic', modeLabel: '图文成品 · ' + (it.tplName || ''), template: it.template, width: it.w, height: it.h };
+    const files = [{ id: uid('f'), name: `${stem}.png`, size: blob.size || 0, type: 'image/png', relPath: rel, thumb }];
+    t.versions.push({ id: uid('v'), n: verNo, files, note: `图文成品 · ${it.tplName || ''}`, createdAt: nowISO(), meta });
+    t.currentVersion = t.versions[t.versions.length - 1].id;
+    if (['待开始', '制作中', '改稿中'].includes(t.status)) t.status = '待审稿';
+    sb.updatedAt = nowISO();
+    saveState();
+    renderStudio(view);
+    toast(`图文成品已入库为 v${verNo}（${rel}）`);
+  } catch (err) {
+    toast('入库失败：' + ((err && err.message) || err), true);
+  }
+}
+
 function renderStudio(view) {
   let tid = studioPickTask();
   if (!tid && !state.tasks.length) {
@@ -1643,11 +1913,11 @@ function renderStudio(view) {
   const freeOpts = (state.freeStoryboards || []).map(x => `<option value="${esc(x.id)}" ${x.id === tid ? 'selected' : ''}>自由分镜 · ${esc(x.theme || x.title || '未命名')}（${(x.shots || []).length} 镜）</option>`).join('');
   $('#topActions').innerHTML = `<select class="input" id="stuTask" style="width:auto;max-width:440px">${taskOpts}${freeOpts ? `<optgroup label="自由分镜（不绑定订单）">${freeOpts}</optgroup>` : ''}</select><button class="btn" id="stuNewFree">＋ 新建自由分镜</button>`;
   const sel = $('#stuTask');
-  if (sel) sel.onchange = () => { studioSetTask(sel.value); studio.msgs = {}; studio.busyShot = {}; renderStudio(view); };
+  if (sel) sel.onchange = () => { studioSetTask(sel.value); studio.msgs = {}; studio.busyShot = {}; studio.refMsg = { text: '', cls: '' }; studio.graphicMsg = { text: '', cls: '' }; renderStudio(view); };
   $('#stuNewFree').onclick = () => {
     const x = newFreeStoryboard();
     state.freeStoryboards.push(x);
-    studioSetTask(x.id); studio.msgs = {}; studio.busyShot = {};
+    studioSetTask(x.id); studio.msgs = {}; studio.busyShot = {}; studio.refMsg = { text: '', cls: '' }; studio.graphicMsg = { text: '', cls: '' };
     saveState(); renderStudio(view);
     toast('已新建自由分镜');
   };
@@ -1662,6 +1932,15 @@ function renderStudio(view) {
   const resolvedMode = resolveFilmMode(sb, state);
   const curProvider = pickVideoProvider(state, sb);
   const readyProvs = VIDEO_PROVIDERS.filter(p => videoReady(state, p.id));
+  const sbRefs = (sb.refs || []).filter(r => r && (r.path || r.thumb));
+  const refMsg = studio.refMsg || { text: '', cls: '' };
+  const graphic = sb.graphic || newGraphic();
+  const gTpl = graphicTemplate(graphic.template);
+  const gImg = (graphic.image && graphic.image.path) ? graphic.image : (sbRefs[0] || null);
+  const gMsg = studio.graphicMsg || { text: '', cls: '' };
+  const planSegs = resolvedMode === 'whole' ? planVideoSegments(sb, curProvider) : [];
+  const planMax = videoMaxDur(sb, curProvider);
+  const refWarn = (resolvedMode === 'whole' || resolvedMode === 'shots') && !sbRefs.length;
 
   view.innerHTML = `
     <div id="pipeBox">${pipeBoxHtml()}</div>
@@ -1694,6 +1973,30 @@ function renderStudio(view) {
         <p class="hint mt8">DeepSeek 按主题 / 卖点 / 时长 / 镜头数输出分镜（每镜：口播句、字幕、画面、景别运镜、环境声）。之后逐镜改、逐镜出分镜图、按视频模型官方规范编译提示词，再点「一键成片」自动出片并入库。</p>
       </div>
 
+      <div class="card section-gap" id="sbRefCard">
+        <div class="spread">
+          <h3 style="margin:0">产品参考图 <small>一致性锚点 @图1 · 全片所有镜头都以它为准（整片 / 逐镜 / 分镜图）</small></h3>
+          <div class="row">
+            <button class="btn sm accent" id="sbRefGen" ${studio.busyRef ? 'disabled' : ''}>${studio.busyRef ? '生成中…' : '生成产品底图'}</button>
+            <button class="btn sm" id="sbRefPickAsset">从素材库选</button>
+            <button class="btn sm" id="sbRefPickFile">选本机产品图</button>
+          </div>
+        </div>
+        <div class="ref-strip mt12">
+          ${sbRefs.length
+            ? sbRefs.map((r, i) => `<div class="ref-item">
+                <div class="ref-thumb" ${r.path ? `data-ref-preview="${esc(r.path)}"` : ''}>${r.thumb ? `<img src="${esc(r.thumb)}" alt="" />` : '<span class="ph">无预览</span>'}</div>
+                <div class="ref-cap"><b>@图${i + 1}</b><button class="btn sm ghost" data-ref-del="${i}" title="移除这张">×</button></div>
+              </div>`).join('')
+            : '<div class="hint">还没有产品参考图：点「生成产品底图」用本机 ComfyUI 出一张干净底图（约 40 秒），或「选本机产品图」用商家的真实产品照。<br/>视频模型 / 分镜图都以它锁定产品外观——没有它，各镜各画各的，产品就会对不上。</div>'}
+        </div>
+        <div class="field mt12"><label>参考说明 <span class="hint">（写进提示词「参考素材」；留空 = 保持外形、颜色、材质与结构一致，不沿用原图背景与构图）</span></label>
+          <input class="input" id="sbRefNote" value="${esc(sb.refNote || '')}" placeholder="如：奶白色磨砂杯身 + 不锈钢杯盖；保持杯型、颜色、杯盖结构一致，不沿用原图背景" />
+        </div>
+        <div class="row mt8"><span class="gen-status ${esc(refMsg.cls || '')}" id="sbRefMsg">${esc(refMsg.text || '')}</span></div>
+        <p class="hint mt8">已选 ${sbRefs.length} 张（建议 1 张正面/45° 主图即可，最多 8 张）· 生成底图走当前出图通道「${esc(adapterById(sb.imageChannel || 'comfyui').label)}」· 主图和图文排版区默认也用第 1 张当底图。</p>
+      </div>
+
       <div class="card section-gap">
         <div class="spread">
           <h3 style="margin:0">成片设置 <small>一键成片按这里的设置执行</small></h3>
@@ -1702,10 +2005,10 @@ function renderStudio(view) {
         <div class="form-grid mt12">
           <div class="field"><label>成片方式</label>
             <select class="input" id="sbVideoMode">
-              <option value="" ${sb.videoMode === '' ? 'selected' : ''}>自动（有已启用的视频平台就走逐镜视频，否则走到分镜图运镜）→ 当前：${esc(filmModeLabel(resolvedMode))}</option>
-              <option value="frames" ${sb.videoMode === 'frames' ? 'selected' : ''}>分镜图 + 运镜（本地免费，不调用线上视频模型）</option>
-              <option value="shots" ${sb.videoMode === 'shots' ? 'selected' : ''}>逐镜 AI 视频（分镜图作首帧，逐镜调用线上视频模型）</option>
-              <option value="whole" ${sb.videoMode === 'whole' ? 'selected' : ''}>整片 AI 视频直出（一条提示词生成整片，再用 ffmpeg 叠字幕 / 标识）</option>
+              <option value="" ${sb.videoMode === '' ? 'selected' : ''}>自动（有已启用的视频平台走整片直出，否则走本地分镜图运镜预演）→ 当前：${esc(filmModeLabel(resolvedMode))}</option>
+              <option value="whole" ${sb.videoMode === 'whole' ? 'selected' : ''}>整片 AI 视频直出（推荐：≤上限一次出整条；超过自动分段，每段引用产品参考图）</option>
+              <option value="shots" ${sb.videoMode === 'shots' ? 'selected' : ''}>逐镜 AI 视频（每镜一条，引用产品参考图）</option>
+              <option value="frames" ${sb.videoMode === 'frames' ? 'selected' : ''}>分镜图 + 运镜（本地免费预演，不调用线上视频模型）</option>
             </select>
           </div>
           <div class="field"><label>线上视频平台 <span class="hint">（逐镜 / 整片时使用）</span></label>
@@ -1725,6 +2028,8 @@ function renderStudio(view) {
             </div>
           </div>
         </div>
+        ${resolvedMode === 'whole' ? `<p class="hint mt8">整片直出计划：合计 ${totalDur(sb)} 秒 → <b>${planSegs.length} 段</b>（${esc(modelInfo(sb.model).name)}${curProvider ? ' / ' + esc((providerDef(curProvider) || {}).name || curProvider) : ''} 单次上限 ${planMax}s）：${planSegs.map((g, i) => `段 ${i + 1}＝${g.dur}s（${g.shots.length} 镜）`).join('，')}${refWarn ? ' · <b style="color:var(--danger)">未选产品参考图，产品一致性无保障</b>' : ' · 每段都引用产品参考图 @图1'}</p>` : ''}
+        ${refWarn ? `<p class="hint mt8" style="color:var(--danger)">${resolvedMode === 'whole' ? '整片直出' : '逐镜视频'}还没选「产品参考图」：模型只能凭文字想象产品，各段产品会对不上——先在上方「产品参考图」选或生成一张。</p>` : ''}
         ${resolvedMode !== 'frames' && !curProvider ? '<p class="hint mt8" style="color:var(--danger)">当前成片方式需要线上视频平台：请到 设置 → 视频生成平台 填 Key 并启用，或把成片方式切到「分镜图 + 运镜」。</p>' : ''}
       </div>
 
@@ -1740,6 +2045,54 @@ function renderStudio(view) {
         <div class="shot-list mt12">
           ${sb.shots.length ? sb.shots.map((s, i) => shotCardHtml(sb, s, i)).join('') : `<div class="empty"><b>还没有分镜</b>填好上面的主题 / 卖点，点「DeepSeek 写分镜」自动拆镜；也可以点「＋ 加一镜」手写。写好分镜直接点右上角「一键成片」。</div>`}
         </div>
+      </div>
+
+      <div class="card section-gap" id="sbGraphicCard">
+        <div class="spread">
+          <h3 style="margin:0">图文成品 <small>产品底图 + 版式 + 文字 → 主图 / 详情长图 / 海报（文字由程序排版，不靠模型写字）</small></h3>
+          <div class="row">
+            <button class="btn sm" id="sbGrPreview">预览成品</button>
+            <button class="btn sm accent" id="sbGrExport" ${studio.busyGraphic ? 'disabled' : ''}>${studio.busyGraphic ? '导出中…' : '导出成品图'}</button>
+          </div>
+        </div>
+        <div class="form-grid mt12">
+          <div class="field"><label>版式模板</label>
+            <select class="input" id="grTpl">
+              ${GRAPHIC_TEMPLATES.map(tp => `<option value="${tp.id}" ${graphic.template === tp.id ? 'selected' : ''}>${esc(tp.name)}（${tp.w}×${tp.h}）</option>`).join('')}
+            </select>
+            <div class="hint mt8">${esc(gTpl.hint)}</div>
+          </div>
+          <div class="field"><label>底图 <span class="hint">（空 = 用产品参考图 @图1）</span></label>
+            <div class="row">
+              ${gImg && gImg.thumb ? `<span class="mini-thumb"><img src="${esc(gImg.thumb)}" alt="" /></span>` : '<span class="hint">还没底图</span>'}
+              <span class="hint ell" style="max-width:280px">${gImg ? esc((graphic.image && graphic.image.path === gImg.path ? '专属底图：' : '用产品参考图：') + (gImg.name || '')) : '先在上方选产品参考图'}</span>
+            </div>
+            <div class="row mt8">
+              <button class="btn sm" id="grImgPickAsset">从素材库换底图</button>
+              ${graphic.image && graphic.image.path ? '<button class="btn sm ghost" id="grImgClear">改回用参考图</button>' : ''}
+            </div>
+          </div>
+          ${gTpl.usesText ? `
+          <div class="field"><label>店铺 / 品牌</label><input class="input" id="grBrand" value="${esc(graphic.brand)}" placeholder="如：星野生活旗舰店" /></div>
+          <div class="field"><label>角标 / 活动标签</label><input class="input" id="grPromo" value="${esc(graphic.promo)}" placeholder="如：新品上市 / 限时 8 折 / 11.11" /></div>
+          <div class="field full"><label>主标题 <span class="hint">（1–2 行，越大越醒目）</span></label><input class="input" id="grTitle" value="${esc(graphic.title)}" placeholder="如：一杯三用 通勤随行" /></div>
+          <div class="field full"><label>副标题 / 卖点句</label><input class="input" id="grSubtitle" value="${esc(graphic.subtitle)}" placeholder="如：316 不锈钢内胆 · 12 小时长效保温" /></div>
+          <div class="field"><label>卖点条 <span class="hint">（每行一条，最多 4 条）</span></label><textarea class="input" id="grBullets" style="min-height:96px" placeholder="奶白磨砂杯身&#10;12h 长效保温&#10;500ml 轻巧便携&#10;一键开盖单手喝">${esc(graphic.bullets)}</textarea></div>
+          <div class="field"><label>价格 / 优惠</label><input class="input" id="grPrice" value="${esc(graphic.price)}" placeholder="如：¥59 / 第 2 件半价" /></div>
+          <div class="field full"><label>底部信息 <span class="hint">（时间 / 地址 / 电话）</span></label><input class="input" id="grFooter" value="${esc(graphic.footer)}" placeholder="如：12.20–1.5 · 长沙市五一广场店 · 0731-88888888" /></div>
+          ` : '<div class="field full"><p class="hint">白底纯净版只放产品、不加文字（平台白底图规范）。需要标题 / 卖点 / 价格请切到「主图 · 卖点版」或海报模板。</p></div>'}
+        </div>
+        <div class="row mt12">
+          <span class="gen-status ${esc(gMsg.cls || '')}" id="grMsg">${esc(gMsg.text || '')}</span>
+        </div>
+        ${(sb.graphics || []).length ? `<div class="graphic-strip mt12">
+          ${sb.graphics.map((it, i) => `<div class="graphic-item">
+            <button class="graphic-thumb" data-graphic-preview="${esc(it.path)}" title="预览成品"><img src="${esc(it.thumb || '')}" alt="" /></button>
+            <div class="graphic-cap"><span class="ell" title="${esc(it.name || '')}">${esc(it.name || '')}</span><button class="btn sm ghost" data-graphic-del="${i}" title="移除">×</button></div>
+            ${isFree ? '' : `<button class="btn sm graphic-ver" data-graphic-version="${i}">入库为 v${nextVersionNo(t)}</button>`}
+          </div>`).join('')}
+        </div>` : ''}
+        <p class="hint mt8">导出 PNG 存到 素材库/图文/&lt;主题&gt;/；订单任务可点「入库为 vN」写进 订单交付/&lt;单号&gt;/&lt;任务&gt;/vN/。文字全部代码排版（微软雅黑 / 宋体），模型只出产品底图。</p>
       </div>
 
       ${!studio.pipeline && sb.film ? `<div class="card section-gap"><h3 style="margin:0 0 10px">最近成片</h3>${filmCardHtml(sb.film, isFree)}</div>` : ''}
@@ -1811,6 +2164,36 @@ function renderStudio(view) {
   const provSel = $('#sbVideoProvider', view);
   if (provSel) provSel.onchange = (e) => { sb.videoProvider = e.target.value; sb.updatedAt = nowISO(); saveState(); renderStudio(view); };
 
+  // —— 产品参考图 / 图文成品字段（输入即存，不重绘以免丢焦点） ——
+  const refNoteEl = $('#sbRefNote', view);
+  if (refNoteEl) refNoteEl.addEventListener('input', () => { sb.refNote = refNoteEl.value; sb.updatedAt = nowISO(); saveState(); refreshStudioPreview(view, sb); });
+  const bindGr = (sel, key) => {
+    const el = $(sel, view);
+    if (!el) return;
+    el.addEventListener('input', () => {
+      if (!sb.graphic || typeof sb.graphic !== 'object') sb.graphic = newGraphic();
+      sb.graphic[key] = el.value;
+      sb.updatedAt = nowISO();
+      saveState();
+    });
+  };
+  bindGr('#grBrand', 'brand'); bindGr('#grPromo', 'promo'); bindGr('#grTitle', 'title'); bindGr('#grSubtitle', 'subtitle');
+  bindGr('#grBullets', 'bullets'); bindGr('#grPrice', 'price'); bindGr('#grFooter', 'footer');
+  const tplSel = $('#grTpl', view);
+  if (tplSel) tplSel.onchange = (e) => {
+    if (!sb.graphic || typeof sb.graphic !== 'object') sb.graphic = newGraphic();
+    const g3 = sb.graphic;
+    g3.template = e.target.value;
+    // 切模板时给空字段补默认值，避免海报出来一片空白
+    const theme = (sb.theme || '').trim();
+    if (e.target.value === 'poster-open' && !String(g3.title || '').trim()) g3.title = '盛大开业';
+    else if (e.target.value !== 'main-clean' && e.target.value !== 'poster-open' && !String(g3.title || '').trim() && theme) g3.title = theme;
+    if (e.target.value !== 'main-clean' && !String(g3.subtitle || '').trim() && (sb.selling || '').trim()) {
+      g3.subtitle = String(sb.selling).split(/[；;\n]/)[0].trim().slice(0, 26);
+    }
+    sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+  };
+
   // —— 镜头字段（输入即存） ——
   $$('[data-shot]', view).forEach(card => {
     const s = sb.shots.find(x => x.id === card.dataset.shot);
@@ -1836,6 +2219,8 @@ function renderStudio(view) {
     if (rprev) { previewFile(rprev.dataset.refPreview); return; }
     const vprev = e.target.closest('[data-video-preview]');
     if (vprev) { previewFile(vprev.dataset.videoPreview); return; }
+    const gprev = e.target.closest('[data-graphic-preview]');
+    if (gprev) { previewFile(gprev.dataset.graphicPreview); return; }
     const b = e.target.closest('button');
     if (!b) return;
 
@@ -1851,6 +2236,76 @@ function renderStudio(view) {
       return;
     }
     if (b.dataset.pipeClose) { studio.pipeline = null; renderStudio(view); return; }
+    if (b.id === 'sbRefGen') { await generateProductRef(view, sb); return; }
+    if (b.id === 'sbRefPickAsset') {
+      const a = await pickAssetModal();
+      if (!a) return;
+      if (!Array.isArray(sb.refs)) sb.refs = [];
+      if (sb.refs.some(r => r && r.path === a.relPath)) { toast('这张已经在产品参考图里了'); return; }
+      sb.refs.push({ path: a.relPath, thumb: a.thumb || '', name: a.name });
+      sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      toast(`已加入产品参考图 @图${sb.refs.length}`);
+      return;
+    }
+    if (b.id === 'sbRefPickFile') {
+      if (!(window.wbNative && window.wbNative.pickFile)) { toast('选本机文件需要桌面客户端', true); return; }
+      if (ws.status !== 'granted' || !ws.handle) { toast('先连接工作区文件夹', true); return; }
+      const abs = await window.wbNative.pickFile({ title: '选择产品图（商家真实产品照）', filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp'] }] });
+      if (!abs) return;
+      try {
+        let relPath = '';
+        if (window.wbNative.importFile && ws.handle.nativeRoot) {
+          const r = await window.wbNative.importFile(ws.handle.nativeRoot, abs, '素材库/产品图');
+          if (!r || !r.ok) throw new Error((r && r.error) || '导入失败');
+          relPath = r.relPath;
+        } else {
+          throw new Error('当前通道不支持导入本机文件');
+        }
+        const f = await FSA.readFileAt(ws.handle, relPath);
+        let thumb = '';
+        try { thumb = await FSA.makeThumb(f, 480); } catch (e) { thumb = ''; }
+        if (!Array.isArray(sb.refs)) sb.refs = [];
+        if (!sb.refs.some(r => r && r.path === relPath)) sb.refs.push({ path: relPath, thumb, name: relPath.split('/').pop() });
+        sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+        toast(`已导入产品图并设为 @图${sb.refs.length}`);
+      } catch (err) { toast('导入失败：' + ((err && err.message) || err), true); }
+      return;
+    }
+    if (b.dataset.refDel !== undefined) {
+      const i = Number(b.dataset.refDel);
+      if (!Array.isArray(sb.refs) || i < 0 || i >= sb.refs.length) return;
+      sb.refs.splice(i, 1);
+      sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      toast('已移除产品参考图');
+      return;
+    }
+    if (b.id === 'sbGrPreview') { await previewGraphic(view, sb); return; }
+    if (b.id === 'sbGrExport') { await exportGraphic(view, sb, { isFree, t, o }); return; }
+    if (b.id === 'grImgPickAsset') {
+      const a = await pickAssetModal();
+      if (!a) return;
+      if (!sb.graphic || typeof sb.graphic !== 'object') sb.graphic = newGraphic();
+      sb.graphic.image = { path: a.relPath, thumb: a.thumb || '', name: a.name };
+      sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      toast('已换图文底图');
+      return;
+    }
+    if (b.id === 'grImgClear') {
+      if (sb.graphic) sb.graphic.image = null;
+      sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      return;
+    }
+    if (b.dataset.graphicDel !== undefined) {
+      const i = Number(b.dataset.graphicDel);
+      if (!Array.isArray(sb.graphics) || i < 0 || i >= sb.graphics.length) return;
+      sb.graphics.splice(i, 1);
+      sb.updatedAt = nowISO(); saveState(); renderStudio(view);
+      return;
+    }
+    if (b.dataset.graphicVersion !== undefined) {
+      await versionGraphic(view, { t, o, sb }, Number(b.dataset.graphicVersion));
+      return;
+    }
     if (b.dataset.filmPlay) { previewFile(b.dataset.filmPlay); return; }
     if (b.dataset.filmReveal) { FSA.revealAt(ws.handle, b.dataset.filmReveal); return; }
     if (b.dataset.filmWork) {

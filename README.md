@@ -3,7 +3,9 @@
 本地优先、单用户的个人创作工作台 —— 把「接单 → 拆任务 → 出稿 → 版本 → 交付」和「一键成片」收进一个 Windows 桌面应用。**一个主题进去，一支带配音、字幕、AI 标识的 MP4 成片出来**，数据只存在你自己的电脑里。
 
 - 桌面端：Electron 45（MIT），Windows x64，绿色免安装，双击即用。
-- 生成台 · **一键成片**：分镜 → 分镜图（本机 ComfyUI 或云端 API）→ 口播配音（Edge 免费在线朗读，断网自动退 Windows 离线语音）→ 字幕 / BGM / AI 标识 → 本地 ffmpeg 运镜合成，或调用**你自己的**线上视频模型（HappyWan / MAGI-2 / Seedance 2.6 / 即梦 / Muse）逐镜出片 → 入库版本 + 一键交付包。
+- 生成台 · **一键成片**：分镜 → 分镜图（本机 ComfyUI 或云端 API）→ 口播配音（Edge 免费在线朗读，断网自动退 Windows 离线语音）→ 字幕 / BGM / AI 标识 → 本地 ffmpeg 运镜合成，或调用**你自己的**线上视频模型（HappyWan / MAGI-2 / Seedance 2.6 / 即梦 / Muse）**整片直出 / 逐镜出片** → 入库版本 + 一键交付包。
+- **产品参考图（一致性锚点）**：生成一张干净产品底图（或导入商家真实产品照）设为 `@图1`——分镜图走图生图锁定产品，整片 / 逐镜视频把参考图作为 `reference_image` 随提示词一起提交，避免各镜产品长得不一样。
+- **图文成品**：产品底图 + 版式 + 文字（全部程序排版）→ 主图白底版 / 主图卖点版 / 详情长图 / 促销海报 / 开业海报共 5 个模板，离屏渲染导出 PNG（1000×1000 / 750×2400 / 1080×1440），可入库为订单版本。
 - 应用内自动更新：启动后自动检查 GitHub Releases，有新版本点一下就能下载、替换、重启完成升级。
 - 开源免费（MIT）：软件本身不收费、没有内置付费账号或激活码；只有你主动接入的第三方服务（DeepSeek、线上视频平台）按它们自己的规则计费，Key 填在你本机设置里。
 
@@ -36,7 +38,7 @@
 
 1. 左侧点 **生成台 · 一键成片**（或在总览点「▶ 去生成台一键成片」）。
 2. 填「主题 / 卖点」（想要的话把口播稿也贴上），点 **DeepSeek 写分镜**；没有 Key 就点「＋ 加一镜」手写。**不建订单也能用**：没有订单任务时自动开一条「自由分镜」，成片存到 `素材库/成片/`。
-3. 看一眼「成片设置」：成片方式（自动 / 分镜图+运镜 本地免费 / 逐镜 AI 视频 / 整片 AI 视频直出）、配音音色、字幕、AI 标识、BGM。
+3. 先在「产品参考图」生成 / 选一张产品底图（**一致性锚点 `@图1`**，强烈建议）；再看「成片设置」：成片方式（自动 / 整片 AI 视频直出 推荐 / 逐镜 AI 视频 / 分镜图+运镜 本地免费）、线上视频平台、配音音色、字幕、AI 标识、BGM。整片直出会实时显示分段计划（几段、每段几秒、是否带参考图）。
 4. 点 **▶ 一键成片**。进度卡实时显示到哪一步；完成后：
    - 订单任务：成片 + 封面写进 `订单交付/<单号>/<任务名>/v<版本>/`，并**入库为该任务的新版本**；
    - 自由分镜：写进 `素材库/成片/`，不产生订单版本。
@@ -47,9 +49,15 @@
 
 | 成片方式 | 怎么出画面 | 费用 | 前提 |
 |---|---|---|---|
-| 分镜图 + 运镜（本地免费） | 逐镜出分镜图 → ffmpeg `zoompan` 推拉摇移 | 0（只耗本机算力） | ffmpeg + 一个出图通道 |
-| 逐镜 AI 视频（线上 API） | 分镜图当首帧，逐镜调用线上视频模型 → 本地统一叠配音/字幕/AI 标识 | 按平台计费（你自己的 Key） | 设置 → 视频生成平台 填 Key 并勾选启用 |
-| 整片 AI 视频直出 | 一条全片提示词生成整片 → 本地叠字幕 / AI 标识 / BGM | 按平台计费 | 同上；时长受该平台上限约束（如 30 秒） |
+| 分镜图 + 运镜（本地免费） | 逐镜出分镜图（有产品参考图时走图生图保产品）→ ffmpeg `zoompan` 推拉摇移 | 0（只耗本机算力） | ffmpeg + 一个出图通道 |
+| 逐镜 AI 视频（线上 API） | 分镜图/产品参考图随提示词提交，逐镜调用线上视频模型 → 本地统一叠配音/字幕/AI 标识 | 按平台计费（你自己的 Key） | 设置 → 视频生成平台 填 Key 并勾选启用 |
+| 整片 AI 视频直出（推荐） | 全片一条提示词出整片：**≤ 单次上限（HappyWan 45s / MAGI-2 30s / Seedance·Muse 15s）一段直出；超过上限自动分段**，每段都引用同一张产品参考图，再由本地 ffmpeg 拼接 | 按平台计费 | 同上 |
+
+### 图文成品（主图 / 详情长图 / 海报）
+
+1. 生成台中部「产品参考图」：点「生成产品底图」（当前出图通道出一张干净产品图，约 40 秒；本机 ComfyUI 未启动会自动拉起），或「选本机产品图」导入商家实拍，或「从素材库选」。
+2. 下方「图文成品」选模板（白底纯净版 / 卖点版 / 详情长图 / 促销海报 / 开业海报），填品牌 / 标题 / 副标题 / 卖点条 / 价格 / 角标 / 底部信息，可「预览成品」。
+3. 点「导出成品图」→ 离屏渲染成 PNG 存 `素材库/图文/<单号>_<任务名>/`（或自由分镜 `<主题>/`）；订单任务可再点「入库为 vN」写进 `订单交付/<单号>/<任务>/vN/`。文字 100% 代码排版，不让模型写字；长图 / 海报在窗口超出屏幕时自动分块截图再拼接，不裁切不变形。
 
 调用线上视频平台前会弹一次**计费确认**（写明平台名、段数、消耗账户额度），取消不会发请求。已生成的分镜图 / 配音 / 视频片段会复用，再次一键成片不会重复扣费。
 
@@ -64,7 +72,7 @@
   - Muse（官方文档未录入，通用 Ark 兼容通道；地址 / 模型 / 接口风格都可改）
   - 每个平台可改「接口地址 / 模型 ID 或接入点 / 接口风格（Ark / DashScope / Sand.ai）/ 启用」，点「校验配置」检查格式是否完整。**真实连通性由平台在你提交生成任务时验证**——本应用不内置任何平台 Key，也不代付费用。
 - **生成模型**：DeepSeek API Key、接口地址、模型、温度；「测试连接」。
-- **本机 ComfyUI**：地址默认 `http://127.0.0.1:3198`；**「启动 ComfyUI」一键拉起本机引擎**（默认目录 `D:\ComfyUI\ComfyUI V-30.0\ComfyUI V-30.0\ComfyUI-V30`，可在设置里改；约 30–60 秒；由工作台启动的 ComfyUI 在关闭工作台时一并关闭）；生成台出图时若 ComfyUI 未启动也会**自动拉起**。可调：观澜 LoRA 强度（默认 0.8，0 = 不用 LoRA）/ 步数（25）/ 默认宽高。工作流模板 `workflows/moss-guanlan-t2i.json`：MOSS-Image 主模型 + KOOK 观澜 LoRA（`LoraLoaderModelOnly`，只改 model 不碰 clip）+ SLG(22) + KSampler 25 步 / CFG 2.5 / er_sde。
+- **本机 ComfyUI**：地址默认 `http://127.0.0.1:3198`；**「启动 ComfyUI」一键拉起本机引擎**（默认目录 `D:\ComfyUI\ComfyUI V-30.0\ComfyUI V-30.0\ComfyUI-V30`，可在设置里改；约 30–60 秒；由工作台启动的 ComfyUI 在关闭工作台时一并关闭）；生成台出图时若 ComfyUI 未启动也会**自动拉起**。可调：观澜 LoRA 强度（默认 0.8，0 = 不用 LoRA）/ 步数（25）/ 默认宽高。工作流模板 `workflows/moss-guanlan-t2i.json`：MOSS-Image 主模型 + KOOK 观澜 LoRA（`LoraLoaderModelOnly`，只改 model 不碰 clip）+ SLG(22) + KSampler 25 步 / CFG 2.5 / er_sde；图生图模板 `workflows/moss-guanlan-i2i.json`（LoadImage → ImageScale → VAEEncode → KSampler，denoise 默认 0.75，实测 0.75 产品外形 / 杯盖结构保持一致，0.85 换场景更明显但会改产品细节）。
 - **云端 API 通道**：通用 HTTP 出图（地址 / 方法 / 请求头 JSON / 请求体模板 / 结果字段路径），勾选启用后出现在生成台通道下拉里。
 - **环境自检**：一键检查 工作区 / 运行方式 / ffmpeg 与配音 / DeepSeek / 线上视频平台 / ComfyUI，哪里没配好直接写怎么补。
 
@@ -113,6 +121,8 @@
 - 一个任务一条分镜（存在 `工作台数据.json` 的 `tasks[].storyboard`），不走无限画布；自由分镜存 `freeStoryboards[]`。顶部下拉可切换订单任务 / 自由分镜，或点「＋ 新建自由分镜」。
 - **项目输入**：主题 / 卖点 / 口播稿（可空）/ 风格 / 画幅 / 目标时长 / 镜头数 / 分镜出图通道 / 全片排除项。
 - **DeepSeek 写分镜**：按镜头数输出每镜 `口播句 / 字幕 / 画面 / 景别运镜 / 环境声`，口播语速按 4–5 字/秒折算；口播稿非空时按原意拆镜。
+- **产品参考图（`sb.refs`，最多 8 张）**：生成产品底图 / 从素材库选 / 选本机产品图（复制进 `素材库/产品图/`）；参考说明 `sb.refNote` 写进提示词「参考素材 @图N」。有参考图时，所有镜头的编译都统一引用 `@图1…`（逐镜单独的参考图选择会收起）；分镜图走图生图、整片 / 逐镜视频以 `reference_image` 提交。
+- **图文成品**：5 个模板的内联 HTML + dataURL 底图，由主进程隐藏窗口离屏渲染成 PNG（`wb:renderHtml`）；窗口被系统夹小时按视口分块滚动截图，再把各块按页面坐标拼成目标像素尺寸（`wb:importFile` 负责把本机图片导入工作区）。
 - **分镜表**：逐镜可改、上下移、删除、加一镜；每镜可设参考图；每镜可单独「生成画面」「生成配音」「生成此镜视频」；配音以真实音频时长为准，变长时自动延长该镜时长。
 - **提示词规范**：HappyWan、MAGI-2 已录入官方规范；Muse、Seedance 2.6 先走通用分镜规范（拿到官方文档后只改 `prompt-guides.js` 一处）。口播句与字幕不写进视频提示词，视频提示词只负责画面、镜头、声音。
 - **两个出图通道**（adapter 统一接口）：本机 ComfyUI（`/comfyui/*` 反代到 `127.0.0.1:3198`，工作流 `workflows/moss-guanlan-t2i.json`；代理转发前去掉浏览器 `Origin` / `Referer`，否则 ComfyUI 的 origin 校验会拿 Host 端口 3198 与工作台端口比较而返回 403）与云端 API 通用适配器（模板变量 `{{prompt}} {{negative}} {{width}} {{height}} {{count}} {{seed}}`）。接新平台：写 `{id, label, kind, enabled, health, generate}` 挂到 `adapters/registry.js`，不动主流程。
@@ -131,6 +141,9 @@ node scripts/test-media.mjs        # 媒体管线：环境检测 / 真实 Edge T
 node scripts/test-video-api.mjs    # 视频模型适配：mock 三平台（Ark 方舟 / DashScope / Sand.ai）+ 本地服务代理，提交字段/轮询/下载/报错/取消/参数适配；35 项
 node scripts/e2e-oneclick.mjs      # 真实 Electron 桌面端端到端（临时 profile 与工作区，不碰你正在用的应用）：mock 出图 API + mock 方舟 + 真实 Edge TTS + 真实 ffmpeg；frames 入库 v1、shots 入库 v2、自由分镜存素材库、预览弹窗、设置校验、环境自检；29 项
 node scripts/test-comfyui.mjs      # 本机 ComfyUI 链路：工作流模板静态校验（观澜 LoRA / 25 步 / CFG 2.5 / er_sde）+ mock ComfyUI 复刻 origin 403 + 代理去 Origin/Referer + 提交载荷（观澜名称/强度/默认 0.8/显式 0/旧 strength 忽略）；18 项
+node scripts/test-refactor.mjs     # v1.5.0 新线单测：refs 编译（@图1…）、整片分段计划（上限 45/30/15s）、图文 5 模板尺寸与文案/转义、ComfyUI i2i 上传与工作流载荷、ffmpeg 多段整片拼接；54 项
+node scripts/e2e-graphics-whole.mjs # 真实桌面端端到端：产品底图生成 → 整片直出分段（mock 方舟收 2 段 × reference_image + 真实 ffmpeg 拼接）→ 5 模板图文导出 PNG 尺寸校验 → 图文入库 v2 → 自由分镜单段直出 → wb:importFile；28 项
+node scripts/test-live-comfy-i2i.mjs # 手动跑的真机 ComfyUI 图生图实测（本机 3198 已启动时）：文生图产品底图 → 图生图换场景；可加 --denoise=0.8 --reuse=<png>
 ```
 
 - 测试要求本机有 ffmpeg/ffprobe（`test-media` / `e2e-oneclick`）；`test-video-api` 纯 Node。
@@ -183,8 +196,10 @@ npm run release
 index.html            单页入口（9 个页面 + 任务抽屉 + 弹窗）
 styles.css            单份样式（语义变量）
 app.js                状态、渲染、事件、更新提示与弹窗（含生成台一键成片）
-prompt-guides.js      视频模型官方提示词规范数据 + 分镜 → 提示词编译器 + lint
-storyboard.js         分镜数据结构（ASPECTS、newShot、ensureStoryboard、totalDur、storyboardText、自由分镜）
+prompt-guides.js      视频模型官方提示词规范数据 + 分镜 → 提示词编译器 + lint + 分镜产品参考图 refs 注入
+storyboard.js         分镜数据结构（ASPECTS、newShot、newGraphic、ensureStoryboard、totalDur、storyboardText、自由分镜）
+graphic-layout.js     图文成品版式：5 个模板（主图白底 / 卖点版 / 详情长图 / 促销海报 / 开业海报）→ 固定像素 HTML
+video-plan.js         整片直出分段计划（按模型 / 平台单次上限装段）+ 每段提示词编译
 store.js              默认模板 / 尺寸预设 / 状态结构（含成片、视频平台设置）/ 提示词与履约单生成
 fs.js                 工作区读写（桌面端原生 fs / 浏览器 File System Access API）、路径解析、文件选择、交付说明
 adapters/inbox.js     回收槽文件名匹配
@@ -199,13 +214,15 @@ media/tts.js          配音统一入口（Edge 优先 → SAPI 离线兜底）
 media/ffmpeg.js       ffmpeg/ffprobe 查找、能力探测、媒体信息读取
 media/assemble.js     成片合成（逐镜运镜 / 视频片段 / 配音对齐 / 字幕 ASS / AI 标识 / BGM）
 media/router.js       本地媒体接口（/api/tts、/api/media/*）
-workflows/moss-guanlan-t2i.json  ComfyUI API 格式工作流（MOSS + 观澜 LoRA，生成台出图用）
+workflows/moss-guanlan-t2i.json  ComfyUI API 格式工作流（MOSS + 观澜 LoRA，生成台出图 / 产品底图）
+workflows/moss-guanlan-i2i.json  ComfyUI API 格式图生图工作流（LoadImage → ImageScale → VAEEncode → KSampler，分镜图锁定产品）
 workflows/moss-t2i.json          ComfyUI API 格式工作流（旧版柯达胶片壳，保留备用）
 server.js             本地静态服务 + ComfyUI / 云端 API 代理 + 媒体接口
 electron/main.js      桌面端主进程（内嵌服务 + 窗口 + 原生 fs/路径 IPC + 更新 IPC）
 electron/preload.js   暴露 window.wbNative（工作区读写、扫描、路径解析、选文件、在文件夹显示、更新）
 electron/updater.js   应用内更新（检查 / 下载 / 解压 / 替换并重启）
-scripts/test-media.mjs / test-video-api.mjs / test-comfyui.mjs / e2e-oneclick.mjs  自动化测试
+scripts/test-media.mjs / test-video-api.mjs / test-comfyui.mjs / e2e-oneclick.mjs / test-refactor.mjs / e2e-graphics-whole.mjs  自动化测试
+scripts/test-live-comfy-i2i.mjs  手动跑的真机 ComfyUI 图生图实测
 scripts/release.mjs   一键发布脚本（打包 + 同步源码 + Release）
 scripts/verify-release.mjs  发布后校验上传资产（版本号 / SHA-256 / 全量 zip 内 app.asar CRC）
 scripts/build.mjs     打包脚本

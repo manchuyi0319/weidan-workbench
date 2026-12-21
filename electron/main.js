@@ -1,7 +1,7 @@
 // electron/main.js —— 微单工坊 桌面端主进程
 // 内嵌静态服务（固定本机端口 17321，保证 localStorage / IndexedDB 跨重启保留）→ BrowserWindow 加载；工作区读写走原生 fs（经 preload 暴露）
 // 更新替换模式：--apply-update=<manifest> 启动的是临时目录里的新版本，只负责替换安装目录并重启
-const { app, BrowserWindow, dialog, ipcMain, shell, Menu } = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, shell, Menu, nativeImage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -260,6 +260,111 @@ function registerIpc() {
     return { size: st.size, type: mimeOf(targetName) };
   });
 
+  // ---- 把本机文件（商家产品图等）复制进工作区 ----
+  ipcMain.handle('wb:importFile', (e, root, absPath, relDir) => {
+    try {
+      const src = path.resolve(String(absPath || ''));
+      if (!fs.existsSync(src) || !fs.statSync(src).isFile()) return { ok: false, error: '找不到要导入的文件' };
+      const dirRel = String(relDir || '素材库/产品图').replace(/^[\\/]+|[\\/]+$/g, '');
+      const base = path.basename(src);
+      let target = safeJoin(root, `${dirRel}/${base}`);
+      fs.mkdirSync(path.dirname(target), { recursive: true });
+      if (fs.existsSync(target)) {
+        const s0 = fs.statSync(target);
+        if (s0.size === fs.statSync(src).size) {
+          return { ok: true, relPath: `${dirRel}/${base}`, size: s0.size, existed: true };
+        }
+        const ext = path.extname(base); const stem = base.slice(0, base.length - ext.length) || 'file';
+        const alt = `${stem}_${Date.now().toString(36)}${ext}`;
+        target = safeJoin(root, `${dirRel}/${alt}`);
+      }
+      fs.copyFileSync(src, target);
+      return { ok: true, relPath: `${dirRel}/${path.basename(target)}`, size: fs.statSync(target).size };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    }
+  });
+
+  // ---- 图文成品导出：离屏渲染 HTML → PNG（宽高 = 成品像素尺寸） ----
+  ipcMain.handle('wb:renderHtml', async (e, opts = {}) => {
+    const w = Math.max(16, Math.round(Number(opts.width) || 1000));
+    const h = Math.max(16, Math.round(Number(opts.height) || 1000));
+    const html = String(opts.html || '');
+    if (!html) return { ok: false, error: 'HTML 为空' };
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'weidan-html-'));
+    const tmpFile = path.join(tmpDir, 'page.html');
+    let win = null;
+    try {
+      fs.writeFileSync(tmpFile, html, 'utf8');
+      win = new BrowserWindow({
+        width: w, height: h, show: false, useContentSize: true, frame: false, resizable: false,
+        backgroundColor: '#ffffff',
+        webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false },
+      });
+      win.setMenuBarVisibility(false);
+      await win.loadFile(tmpFile);
+      try {
+        await win.webContents.executeJavaScript(
+          '(async()=>{try{await document.fonts.ready;}catch(e){}await Promise.all(Array.from(document.images||[]).map(im=>(im.complete&&im.naturalWidth)?0:new Promise(r=>{im.onload=r;im.onerror=r;})));await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));return true;})()',
+          true
+        );
+      } catch (err) { /* 图片/字体等待失败不影响截图 */ }
+      await new Promise((r) => setTimeout(r, 120));
+      // 系统会把窗口夹到屏幕尺寸内（如 750×2400 实际视口只有 750×1392）：
+      // 按实际视口滚动分块截图，再把各块按页面坐标拼成目标像素尺寸——不裁切、不拉伸变形。
+      const wc = win.webContents;
+      const cs = win.getContentSize();
+      const vw = Math.max(1, cs[0]);
+      const vh = Math.max(1, cs[1]);
+      const positions = (total, step) => {
+        if (total <= step) return [0];
+        const arr = [];
+        for (let p = 0; p < total; p += step) arr.push(Math.min(p, total - step));
+        return Array.from(new Set(arr));
+      };
+      const xs = positions(w, vw);
+      const ys = positions(h, vh);
+      const out = Buffer.alloc(w * h * 4);
+      let got = false;
+      for (const sy of ys) {
+        for (const sx of xs) {
+          const sc = await wc.executeJavaScript(
+            `(async()=>{window.scrollTo(${sx},${sy});await new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)));return [window.scrollX,window.scrollY];})()`,
+            true
+          );
+          await new Promise((r) => setTimeout(r, 60));
+          let tile = await wc.capturePage();
+          if (!tile || tile.isEmpty()) continue;
+          let sz = tile.getSize();
+          if (tile.toBitmap().length !== sz.width * sz.height * 4) {
+            // 高 DPI 屏：物理像素缩回 DIP，保证输出像素与目标 1:1
+            tile = tile.resize({ width: sz.width, height: sz.height, quality: 'best' });
+            sz = tile.getSize();
+          }
+          const bmp = tile.toBitmap();
+          const asx = Math.round(Array.isArray(sc) ? sc[0] : sx);
+          const asy = Math.round(Array.isArray(sc) ? sc[1] : sy);
+          const cw = Math.min(sz.width, w - asx);
+          const ch = Math.min(sz.height, h - asy);
+          if (cw <= 0 || ch <= 0) continue;
+          for (let r = 0; r < ch; r++) {
+            bmp.copy(out, ((asy + r) * w + asx) * 4, r * sz.width * 4, r * sz.width * 4 + cw * 4);
+          }
+          got = true;
+        }
+      }
+      if (!got) throw new Error('截图结果为空');
+      const img = nativeImage.createFromBitmap(out, { width: w, height: h });
+      if (!img || img.isEmpty()) throw new Error('拼接截图失败');
+      return { ok: true, bytes: new Uint8Array(img.toPNG()), width: w, height: h };
+    } catch (err) {
+      return { ok: false, error: String((err && err.message) || err) };
+    } finally {
+      try { if (win && !win.isDestroyed()) win.destroy(); } catch (err) {}
+      try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch (err) {}
+    }
+  });
+
   // ---- 本机 ComfyUI 启动 ----
   ipcMain.handle('wb:comfyStart', async (e, opts) => {
     try { return await startComfy(opts || {}); }
@@ -333,10 +438,13 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
       spellcheck: false,
+      // 窗口最小化 / 隐藏时也照常轮询 ffmpeg 与视频任务进度，不降频
+      backgroundThrottling: false,
     },
   });
 
-  mainWindow.once('ready-to-show', () => mainWindow.show());
+  // 测试用 WB_HIDE_WINDOW=1：窗口不显示（仅 CDP 驱动），避免跑自动化时弹窗打扰正在操作的用户
+  if (process.env.WB_HIDE_WINDOW !== '1') mainWindow.once('ready-to-show', () => mainWindow.show());
   mainWindow.loadURL(serverUrl);
 
   // 外链（快捷工具）用系统浏览器打开，不在应用里开新窗口

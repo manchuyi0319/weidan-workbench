@@ -126,29 +126,59 @@ async function buildPlan(spec) {
   const W = even(spec.width || 720, 256);
   const H = even(spec.height || 1280, 256);
   const fps = Math.max(12, Math.min(60, Math.round(Number(spec.fps) || 30)));
-  const baseVideo = spec.baseVideo || '';
-  let probeBase = null;
-  if (baseVideo) {
-    probeBase = await probeFile(baseVideo, spec.ffmpegPath);
-    if (!probeBase.ok) throw new Error('整片视频读取失败：' + (probeBase.error || ''));
+  const baseList = (Array.isArray(spec.baseVideos) ? spec.baseVideos : []).filter(Boolean);
+  if (!baseList.length && spec.baseVideo) baseList.push(spec.baseVideo);
+  const hasBase = baseList.length > 0;
+  const probes = [];
+  for (const bp of baseList) {
+    const pr = await probeFile(bp, spec.ffmpegPath);
+    if (!pr.ok) throw new Error('整片视频读取失败：' + (pr.error || ''));
+    probes.push(pr);
   }
-  const shots = (Array.isArray(spec.shots) ? spec.shots : []).filter((s) => s && typeof s === 'object' && (baseVideo || (s.path && (s.kind === 'image' || s.kind === 'video'))));
-  if (!baseVideo && !shots.length) throw new Error('没有可合成的镜头画面');
+  const shots = (Array.isArray(spec.shots) ? spec.shots : []).filter((s) => s && typeof s === 'object' && (hasBase || (s.path && (s.kind === 'image' || s.kind === 'video'))));
+  if (!hasBase && !shots.length) throw new Error('没有可合成的镜头画面');
 
   // 时长与字幕时间区间
   const weights = shots.map((s) => Math.max(0.2, Number(s.dur) || 1));
   const weightsSum = weights.reduce((a, b) => a + b, 0) || 1;
   let totalDur = 0;
-  if (baseVideo) totalDur = Math.max(1, Number(probeBase.duration) || weightsSum);
+  if (hasBase) totalDur = probes.reduce((a, p) => a + Math.max(0.5, Number(p.duration) || 1), 0);
   else totalDur = Math.round(weights.reduce((a, b) => a + b, 0) * 1000) / 1000;
 
   const ranges = [];
-  {
+  if (hasBase) {
+    if (probes.length === 1) {
+      // 单段整片：各镜字幕按镜头时长权重铺满整片
+      let t = 0;
+      shots.forEach((s, i) => {
+        const dur = (weights[i] / weightsSum) * totalDur;
+        const txt = s.subtitle !== undefined ? s.subtitle : '';
+        ranges.push({ start: Math.round(t * 1000) / 1000, end: Math.round((t + dur) * 1000) / 1000, text: txt });
+        t += dur;
+      });
+    } else {
+      // 多段整片：每段用它自己的实际时长；段内镜头按 segIndex 归组、按权重分配
+      let t0 = 0;
+      for (let bi = 0; bi < probes.length; bi++) {
+        const segDur = Math.max(0.5, Number(probes[bi].duration) || 1);
+        const idxs = shots.map((s, i) => i).filter((i) => (Number(shots[i].segIndex) || 0) === bi);
+        const wSum = idxs.reduce((a, i) => a + weights[i], 0) || 1;
+        let t = t0;
+        for (const i of idxs) {
+          const dur = (weights[i] / wSum) * segDur;
+          const txt = shots[i].subtitle !== undefined ? shots[i].subtitle : '';
+          ranges.push({ start: Math.round(t * 1000) / 1000, end: Math.round((t + dur) * 1000) / 1000, text: txt });
+          t += dur;
+        }
+        t0 += segDur;
+      }
+    }
+  } else {
     let t = 0;
     shots.forEach((s, i) => {
-      const dur = baseVideo ? (weights[i] / weightsSum) * totalDur : Math.max(0.2, Number(s.dur) || 1);
+      const dur = Math.max(0.2, Number(s.dur) || 1);
       const txt = s.subtitle !== undefined ? s.subtitle : '';
-      ranges.push({ start: baseVideo ? t : Math.round(t * 1000) / 1000, end: baseVideo ? t + dur : Math.round((t + dur) * 1000) / 1000, text: txt });
+      ranges.push({ start: Math.round(t * 1000) / 1000, end: Math.round((t + dur) * 1000) / 1000, text: txt });
       t += dur;
     });
   }
@@ -159,13 +189,32 @@ async function buildPlan(spec) {
   let vbaseLabel = 'vbase';
   let abaseLabel = 'abase';
 
-  if (baseVideo) {
-    const vi = pushInput(ffArgs, inputs, ['-i', baseVideo]);
-    fc.push(`[${vi}:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${fps},format=yuv420p,trim=duration=${totalDur},setpts=PTS-STARTPTS[${vbaseLabel}]`);
-    if (probeBase.hasAudio) {
-      fc.push(`[${vi}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration=${totalDur},asetpts=PTS-STARTPTS[${abaseLabel}]`);
+  if (hasBase) {
+    if (probes.length === 1) {
+      const vi = pushInput(ffArgs, inputs, ['-i', baseList[0]]);
+      fc.push(`[${vi}:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${fps},format=yuv420p,trim=duration=${totalDur},setpts=PTS-STARTPTS[${vbaseLabel}]`);
+      if (probes[0].hasAudio) {
+        fc.push(`[${vi}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration=${totalDur},asetpts=PTS-STARTPTS[${abaseLabel}]`);
+      } else {
+        fc.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${totalDur},asetpts=PTS-STARTPTS[${abaseLabel}]`);
+      }
     } else {
-      fc.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${totalDur},asetpts=PTS-STARTPTS[${abaseLabel}]`);
+      // 多段（超过模型单次时长上限自动分段生成）：逐段规整 → 音画一起 concat
+      const vLabels = [], aLabels = [];
+      baseList.forEach((bp, bi) => {
+        const d = Math.max(0.5, Number(probes[bi].duration) || 1);
+        const vi = pushInput(ffArgs, inputs, ['-i', bp]);
+        fc.push(`[${vi}:v]scale=${W}:${H}:force_original_aspect_ratio=increase,crop=${W}:${H},setsar=1,fps=${fps},format=yuv420p,tpad=stop_mode=clone:stop_duration=0.4,trim=duration=${d},setpts=PTS-STARTPTS[vb${bi}]`);
+        if (probes[bi].hasAudio) {
+          fc.push(`[${vi}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad,atrim=duration=${d},asetpts=PTS-STARTPTS[ab${bi}]`);
+        } else {
+          fc.push(`anullsrc=r=48000:cl=stereo,atrim=duration=${d},asetpts=PTS-STARTPTS[ab${bi}]`);
+        }
+        vLabels.push(`[vb${bi}]`);
+        aLabels.push(`[ab${bi}]`);
+      });
+      const pairs = vLabels.map((v, i) => `${v}${aLabels[i]}`).join('');
+      fc.push(`${pairs}concat=n=${baseList.length}:v=1:a=1[${vbaseLabel}][${abaseLabel}]`);
     }
   } else {
     // 逐镜画面
@@ -229,7 +278,7 @@ async function buildPlan(spec) {
   return {
     ffmpeg: d.ffmpeg, ffprobe: d.ffprobe, width: W, height: H, fps, totalDur,
     ffArgs, inputsCount: inputs.length, filterScript: fc.join(';\n'), assText,
-    vout: vbaseLabel, aout, probeBase,
+    vout: vbaseLabel, aout, probeBase: probes[0] || null,
   };
 }
 

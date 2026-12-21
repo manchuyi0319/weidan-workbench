@@ -1,9 +1,12 @@
 // storyboard.js —— 「一键成片」分镜数据结构：任务 t.storyboard
 // 一个任务一条分镜（主题/卖点/风格/画幅/视频模型 + 若干镜头）。
+// 产品参考图 sb.refs：全片一致性的唯一锚点（按顺序对应提示词 @图1…），整片/逐镜/分镜图都引用它。
 // 镜头字段：dur 秒、voice 口播句（后期 TTS）、subtitle 字幕、visual 画面描述、
 //           camera 景别/机位/运镜、sound 环境声/音效（只给视频模型用）、
 //           imagePrompt 生图提示词（空 = 用 visual）、videoPrompt 编译/优化后的模型提示词、
-//           ref 参考图 { path, thumb, name }、refNote 参考图用途说明、status 状态。
+//           ref 参考图 { path, thumb, name }（旧版逐镜参考，sb.refs 为空时才用）、refNote 参考图用途说明、status 状态。
+// 整片视频分段记录 sb.videoSegments[]：{ path, dur, provider, prompt, hasAudio, at }（>模型上限时多段，ffmpeg 拼接）。
+// 图文成品 sb.graphic（排版字段）+ sb.graphics[]（已导出的成品图 { path, thumb, name, template, w, h, at }）。
 
 import { uid, nowISO } from './store.js';
 
@@ -44,6 +47,21 @@ export function newShot(patch = {}) {
   }, patch);
 }
 
+/** 图文成品排版字段（主图 / 详情长图 / 海报共用；留空的字段模板里不显示） */
+export function newGraphic(patch = {}) {
+  return Object.assign({
+    template: 'main-sell', // 模板 id 见 graphic-layout.js
+    brand: '',             // 店铺 / 品牌名
+    title: '',             // 主标题
+    subtitle: '',          // 副标题 / 卖点句
+    bullets: '',           // 卖点列表（每行一条，最多取 4 条）
+    price: '',             // 价格 / 优惠文案（如 ¥59 / 2 件 8 折）
+    promo: '',             // 角标 / 活动标签（如 新品上市 / 限时优惠）
+    footer: '',            // 底部信息（活动时间 / 地址 / 电话）
+    image: null,           // 产品底图 { path, thumb, name }；空 = 用产品参考图 @图1
+  }, patch);
+}
+
 export function newStoryboard(task, order) {
   const o = order || {};
   return {
@@ -58,10 +76,15 @@ export function newStoryboard(task, order) {
     shotCount: 6,
     model: 'happywan',
     imageChannel: '',
-    videoMode: '',       // '' = 自动（已配置视频平台→逐镜视频，否则分镜图运镜）| frames | shots | whole
+    refs: [],            // 产品参考图（一致性锚点 @图1…）：[{ path, thumb, name }]
+    refNote: '',         // 参考说明（写进提示词【参考素材】；空 = 默认）
+    videoMode: '',       // '' = 自动（已配置视频平台→整片直出 whole，否则分镜图运镜 frames）| frames | shots | whole
     videoProvider: '',   // '' = 跟随提示词模型 / 第一个已配置平台
     exclusions: DEFAULT_EXCLUSIONS,
     shots: [],
+    videoSegments: [],   // 整片视频分段结果
+    graphic: newGraphic(),
+    graphics: [],        // 已导出的图文成品图
     createdAt: nowISO(),
     updatedAt: nowISO(),
   };
@@ -76,8 +99,13 @@ export function normalizeStoryboard(sb, task, order) {
   }
   if (sb.videoMode === undefined || sb.videoMode === null) sb.videoMode = '';
   if (sb.videoProvider === undefined || sb.videoProvider === null) sb.videoProvider = '';
+  if (!Array.isArray(sb.refs)) sb.refs = [];
+  if (sb.refNote === undefined || sb.refNote === null) sb.refNote = '';
   if (!Array.isArray(sb.shots)) sb.shots = [];
   sb.shots = sb.shots.map(s => Object.assign(newShot(), s || {}));
+  if (!Array.isArray(sb.videoSegments)) sb.videoSegments = [];
+  sb.graphic = newGraphic(sb.graphic && typeof sb.graphic === 'object' ? sb.graphic : {});
+  if (!Array.isArray(sb.graphics)) sb.graphics = [];
   return sb;
 }
 

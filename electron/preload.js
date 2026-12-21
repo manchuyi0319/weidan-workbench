@@ -16,6 +16,9 @@ contextBridge.exposeInMainWorld('wbNative', {
     throw new Error((r && r.error) || '路径解析失败');
   },
   pickFile: (opts) => ipcRenderer.invoke('wb:pickFile', opts || {}),
+  importFile: (root, absPath, relDir) => ipcRenderer.invoke('wb:importFile', root, absPath, relDir),
+  // 图文成品导出：离屏 HTML → PNG 字节
+  renderHtml: (opts) => ipcRenderer.invoke('wb:renderHtml', opts || {}),
   reveal: (root, relPath, absPath) => ipcRenderer.invoke('wb:reveal', root, relPath, absPath),
 
   // 本机 ComfyUI 一键启动（由主进程拉起并随本次退出关闭）

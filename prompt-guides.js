@@ -9,8 +9,10 @@
 //   VIDEO_MODELS                 模型元信息（选择器 / 设置页）
 //   guideOf(id)                  该模型的规范对象（参数上限、结构、要点、示例、文档链接）
 //   compileShot(id, sb, shot, i) 把单镜编译成该模型的提示词（逐镜生成用，时间从 0 开始）
-//   compileStoryboard(id, sb)    把整条分镜编译成全片提示词（带累计时间码）
+//   compileStoryboard(id, sb)    把整条分镜编译成全片提示词（带累计时间码；传 sb.shots 子集可编分段）
+//   modelDuration(id)            该模型单次生成时长上下限（整片超过上限按它自动分段）
 //   lintPrompt(id, text)         字数上限 / 必备排除项检查，返回提示数组
+// 参考素材：sb.refs（分镜级产品参考图，全片一致性的唯一锚点，按顺序对应 @图1…）；旧数据逐镜 shot.ref 仍兼容。
 // 口播句（shot.voice）不进视频提示词：视频模型只负责画面 + 环境声，口播由后期 TTS 叠加、字幕后期烧录。
 
 export const EXCLUSIONS = '无对白、无旁白、不要字幕、不要BGM、不要水印';
@@ -43,6 +45,8 @@ const GUIDE = {
     name: 'HappyWan',
     official: true,
     docUrl: VIDEO_MODELS[0].docUrl,
+    minDur: 2,
+    maxDur: 45,
     limits: {
       chars: 25000,
       duration: '2–45 秒（整秒）',
@@ -77,6 +81,8 @@ const GUIDE = {
     name: 'MAGI-2',
     official: true,
     docUrl: VIDEO_MODELS[1].docUrl,
+    minDur: 4,
+    maxDur: 30,
     limits: {
       chars: 20000,
       duration: '4–30 秒',
@@ -111,6 +117,8 @@ const GUIDE = {
     name: 'Muse',
     official: false,
     docUrl: '',
+    minDur: 4,
+    maxDur: 15,
     limits: {
       chars: 4000,
       duration: '以平台可选时长为准（通常 4–15 秒）',
@@ -140,6 +148,8 @@ const GUIDE = {
     name: 'Seedance 2.6',
     official: false,
     docUrl: '',
+    minDur: 4,
+    maxDur: 15,
     limits: {
       chars: 4000,
       duration: '以平台可选时长为准（通常 4–15 秒）',
@@ -202,6 +212,32 @@ function refDesc(shot) {
   return (s || '参考图中的产品/主体外观，保持外形、颜色与材质一致；不沿用原图背景与构图').replace(/[。.]+$/, '');
 }
 
+/** 分镜级产品参考图（sb.refs）：全片一致性的唯一锚点，按上传顺序对应 @图1… */
+function sbRefs(sb) {
+  return ((sb && Array.isArray(sb.refs)) ? sb.refs : []).filter(r => r && (r.path || r.thumb || r.name));
+}
+
+function sbRefNote(sb, r) {
+  const s = clean(r && r.note) || clean(sb && sb.refNote) || '产品参考图：保持产品外形、颜色、材质与结构一致；不沿用原图背景与构图';
+  return s.replace(/[。.]+$/, '');
+}
+
+/**
+ * 一条分镜可用的参考素材列表（按 @图1… 编号顺序）。
+ * 有产品参考图（sb.refs）时全片统一用它；没有时才退回旧的逐镜 shot.ref。
+ * @returns {Array<{note:string, shotIdx?:number}>}
+ */
+function refsFor(sb, shots) {
+  const out = [];
+  const list = sbRefs(sb);
+  if (list.length) {
+    for (const r of list) out.push({ note: sbRefNote(sb, r) });
+    return out;
+  }
+  (shots || []).forEach((s, i) => { if (hasRef(s)) out.push({ note: refDesc(s), shotIdx: i }); });
+  return out;
+}
+
 function styleOf(sb) {
   return clean(sb && sb.style) || '自然写实';
 }
@@ -230,7 +266,8 @@ function soundPhrase(shot) {
 
 function happywanShot(sb, shot, idx, start) {
   const dur = shotDur(shot);
-  const ref = hasRef(shot) ? `\n【参考素材】\n@图1：${refDesc(shot)}。\n` : '\n';
+  const rf = refsFor(sb, [shot]);
+  const ref = rf.length ? `\n【参考素材】\n${rf.map((r, i) => `@图${i + 1}：${r.note}。`).join('\n')}\n` : '\n';
   return (
     `【概要】\n约 ${dur} 秒、${clean(sb.aspect) || '9:16'} 画幅的${styleOf(sb)}短视频，${themeOf(sb)}。本镜：${clean(shot.subtitle) || clean(shot.visual).slice(0, 18) || '镜头 ' + (idx + 1)}。\n` +
     ref +
@@ -242,10 +279,8 @@ function happywanShot(sb, shot, idx, start) {
 function happywanStoryboard(sb) {
   const shots = sb.shots || [];
   let t = 0;
-  const refs = [];
-  shots.forEach((s, i) => {
-    if (hasRef(s)) refs.push(`@图${refs.length + 1}：${refDesc(s)}（用于镜头 ${i + 1}）`);
-  });
+  const rf = refsFor(sb, shots);
+  const refs = rf.map((r, i) => `@图${i + 1}：${r.note}${r.shotIdx !== undefined ? '（用于镜头 ' + (r.shotIdx + 1) + '）' : '（全片所有镜头参考）'}`);
   const body = shots.map((s, i) => {
     const dur = shotDur(s);
     const a = t, b = t + dur; t = b;
@@ -266,15 +301,14 @@ function magi2Header(sb, total, single) {
   const lines = [];
   const shots = sb.shots || [];
   if (!single) {
-    const refs = [];
-    shots.forEach((s, i) => {
-      if (hasRef(s)) refs.push(`@图${refs.length + 1}：${refDesc(s)}（镜头 ${i + 1} 参考）`);
-    });
+    const rf = refsFor(sb, shots);
+    const refs = rf.map((r, i) => `@图${i + 1}：${r.note}${r.shotIdx !== undefined ? '（镜头 ' + (r.shotIdx + 1) + ' 参考）' : '（全片所有镜头参考）'}`);
     if (refs.length) lines.push(`参考素材：\n${refs.join('\n')}\n`);
     lines.push(`生成一段 ${total} 秒、${clean(sb.aspect) || '9:16'} 的${styleOf(sb)}短视频，共 ${shots.length} 个镜头。${themeOf(sb)}${clean(sb.selling) ? '；核心卖点：' + clean(sb.selling) : ''}。`);
   } else {
     const s = shots[0] || {};
-    if (hasRef(s)) lines.push(`@图1：${refDesc(s)}。\n`);
+    const rf = refsFor(sb, [s]);
+    if (rf.length) lines.push(`${rf.map((r, i) => `@图${i + 1}：${r.note}`).join('\n')}。\n`);
     lines.push(`生成一段 ${total} 秒、${clean(sb.aspect) || '9:16'} 的${styleOf(sb)}短视频。${themeOf(sb)}：${clean(s.visual) || '产品展示'}。`);
   }
   return lines.join('\n');
@@ -312,15 +346,16 @@ function magi2Storyboard(sb) {
 
 function genericShot(sb, shot) {
   const dur = shotDur(shot);
-  const ref = hasRef(shot) ? `@图1：${refDesc(shot)}。` : '';
+  const rf = refsFor(sb, [shot]);
+  const ref = rf.length ? rf.map((r, i) => `@图${i + 1}：${r.note}。`).join('') : '';
   return `【镜头 1｜0–${dur} 秒】\n${ref}${shotScene(shot)}${styleOf(sb)}，${clean(sb.aspect) || '9:16'} 画幅。声音：${soundPhrase(shot)}。${exclusionsOf(sb)}。`;
 }
 
 function genericStoryboard(sb) {
   const shots = sb.shots || [];
   let t = 0;
-  const refs = [];
-  shots.forEach((s, i) => { if (hasRef(s)) refs.push(`@图${refs.length + 1}：${refDesc(s)}（镜头 ${i + 1}）`); });
+  const rf = refsFor(sb, shots);
+  const refs = rf.map((r, i) => `@图${i + 1}：${r.note}${r.shotIdx !== undefined ? '（镜头 ' + (r.shotIdx + 1) + '）' : '（全片所有镜头）'}`);
   const lines = shots.map((s, i) => {
     const dur = shotDur(s); const a = t, b = t + dur; t = b;
     return `【镜头 ${i + 1}｜${a}–${b} 秒】${shotScene(s)}声音：${soundPhrase(s)}。`;
@@ -345,6 +380,12 @@ export function compileShot(modelId, sb, shot, idx = 0) {
     case 'magi2': return magi2Shot(sb, shot);
     default: return genericShot(sb, shot);
   }
+}
+
+/** 模型单次生成时长上下限（秒）：整片超上限时按它自动分段 */
+export function modelDuration(modelId) {
+  const g = guideOf(modelId);
+  return { min: Number(g.minDur) || 4, max: Number(g.maxDur) || 15 };
 }
 
 /** 全片提示词（一条提示词出多镜头成片用）：带累计时间码 */
