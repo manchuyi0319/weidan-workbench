@@ -92,7 +92,7 @@ export function emptyState() {
         { id: 'jimeng', name: '即梦', url: 'https://jimeng.jianying.com' },
         { id: 'kling', name: '可灵', url: 'https://klingai.kuaishou.com' },
       ],
-      comfy: { strength: 0, steps: 25, defaultWidth: 1024, defaultHeight: 1024 },
+      comfy: { loraStrength: 0.8, steps: 25, defaultWidth: 1024, defaultHeight: 1024 },
       api: {
         enabled: false, name: '云端 API', method: 'POST', url: '', headers: '',
         bodyTemplate: '{"prompt":"{{prompt}}","negative_prompt":"{{negative}}","width":{{width}},"height":{{height}},"n":{{count}}}',
@@ -146,6 +146,7 @@ export function normalizeState(s) {
   const out = Object.assign({}, base, s);
   out.settings = Object.assign({}, base.settings, s.settings || {});
   out.settings.comfy = Object.assign({}, base.settings.comfy, (s.settings || {}).comfy || {});
+  delete out.settings.comfy.strength; // 旧版字段（默认 0 = 没用 LoRA）已废弃，统一走 loraStrength（默认 0.8 观澜）
   out.settings.api = Object.assign({}, base.settings.api, (s.settings || {}).api || {});
   out.settings.gen = Object.assign({}, base.settings.gen, (s.settings || {}).gen || {});
   out.settings.gen.llm = Object.assign({}, base.settings.gen.llm, ((s.settings || {}).gen || {}).llm || {});

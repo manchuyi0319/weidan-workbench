@@ -1137,6 +1137,17 @@ function fileToDataUrl(file) {
   });
 }
 
+/** 本机 ComfyUI 出图前：未连通则自动拉起（仅桌面端；网页版只报错提示） */
+async function ensureComfyStarted(onStatus) {
+  try { await comfy.health(); return; } catch (e) {
+    if (!(typeof window !== 'undefined' && window.wbNative && window.wbNative.comfyStart)) throw e;
+    onStatus && onStatus('本机 ComfyUI 未连通，正在自动启动（约 30–60 秒）…');
+    const st = await window.wbNative.comfyStart({ dir: ((state.settings.comfy || {}).dir || '').trim() || undefined });
+    if (!st || !st.ok) throw new Error('自动启动 ComfyUI 失败：' + ((st && st.error) || '未知原因'));
+    onStatus && onStatus('ComfyUI 已启动，开始出图…');
+  }
+}
+
 /** 生成（或复用）一镜的分镜图，返回 s.frame */
 async function ensureShotFrame(t, o, sb, s, onStatus) {
   if (s.frame && s.frame.path) return s.frame;
@@ -1145,6 +1156,7 @@ async function ensureShotFrame(t, o, sb, s, onStatus) {
   if (!prompt) throw new Error('镜头还没填「画面」或「生图提示词」');
   const adp = adapterById(sb.imageChannel || 'comfyui');
   const { width, height } = aspectSize(sb.aspect);
+  if (adp.id === 'comfyui') await ensureComfyStarted(onStatus);
   const results = await adp.generate({
     state, prompt, negative: '水印, 文字变形, 乱码文字, 多余手指, 低清晰度', width, height, count: 1,
     onStatus: onStatus || (() => {}),
@@ -2544,19 +2556,21 @@ function renderSettings(view) {
       </div>
 
       <div class="card">
-        <h3>本机 ComfyUI</h3>
+        <h3>本机 ComfyUI <small>MOSS + 观澜 LoRA 出图</small></h3>
         <div class="form-grid">
-          <div class="field"><label>LoRA 强度（0 = 不用 LoRA）</label><input class="input" id="stStrength" type="number" step="0.1" min="0" max="2" value="${comfyCfg.strength ?? 0}" /></div>
-          <div class="field"><label>步数</label><input class="input" id="stSteps" type="number" min="1" value="${comfyCfg.steps ?? 25}" /></div>
+          <div class="field full"><label>ComfyUI 目录 <span class="hint">（留空 = 默认 D:\\ComfyUI\\ComfyUI V-30.0\\ComfyUI V-30.0\\ComfyUI-V30）</span></label><input class="input" id="stComfyDir" placeholder="D:\\ComfyUI\\...\\ComfyUI-V30" value="${esc(comfyCfg.dir || '')}" /></div>
+          <div class="field"><label>观澜 LoRA 强度 <span class="hint">（0 = 不用 LoRA；建议 0.8）</span></label><input class="input" id="stLoraStrength" type="number" step="0.1" min="0" max="2" value="${comfyCfg.loraStrength ?? 0.8}" /></div>
+          <div class="field"><label>步数 <span class="hint">（MOSS 固定 25）</span></label><input class="input" id="stSteps" type="number" min="1" value="${comfyCfg.steps ?? 25}" /></div>
           <div class="field"><label>默认宽</label><input class="input" id="stW" type="number" value="${comfyCfg.defaultWidth ?? 1024}" /></div>
           <div class="field"><label>默认高</label><input class="input" id="stH" type="number" value="${comfyCfg.defaultHeight ?? 1024}" /></div>
         </div>
         <div class="row mt8">
+          <button class="btn accent" id="stComfyStart">启动 ComfyUI</button>
           <button class="btn" id="stComfyTest">测试连接</button>
           <button class="btn primary" id="stComfySave">保存</button>
           <span class="gen-status" id="stComfyMsg"></span>
         </div>
-        <p class="hint mt8">页面通过本地服务代理 /comfyui/* 访问 127.0.0.1:3198；工作流模板在 微单工坊/workflows/moss-t2i.json。</p>
+        <p class="hint mt8">桌面端「启动 ComfyUI」自动拉起本机引擎（端口 3198，约 30–60 秒；关闭工作台时一并关闭）；生成台出图时若未启动也会自动拉起。出图不经过云端，工作流模板：<code>workflows/moss-guanlan-t2i.json</code>（MOSS 主模型 + 观澜 LoRA + 25 步 / CFG 2.5）。</p>
       </div>
 
       <div class="card">
@@ -2738,6 +2752,24 @@ function renderSettings(view) {
 
   // ComfyUI
   const msg = $('#stComfyMsg', view);
+  $('#stComfyStart', view).onclick = async () => {
+    const dir = $('#stComfyDir', view).value.trim();
+    comfyCfg.dir = dir;
+    if (!window.wbNative || !window.wbNative.comfyStart) {
+      msg.textContent = '「启动 ComfyUI」仅桌面客户端可用；网页版请手动启动 ComfyUI 后点「测试连接」';
+      msg.className = 'gen-status err';
+      return;
+    }
+    msg.textContent = await (async () => { try { await comfy.health(); return '已在运行（127.0.0.1:3198），无需重复启动'; } catch (e) { return null; } })() || '';
+    if (msg.textContent) { msg.className = 'gen-status ok'; return; }
+    msg.textContent = '正在启动 ComfyUI（首次约 30–60 秒）…'; msg.className = 'gen-status';
+    try {
+      const r = await window.wbNative.comfyStart({ dir: dir || undefined });
+      if (!r || !r.ok) { msg.textContent = '启动失败：' + ((r && r.error) || '未知原因'); msg.className = 'gen-status err'; return; }
+      msg.textContent = r.already ? 'ComfyUI 已在运行（127.0.0.1:3198）' : `ComfyUI 已启动（约 ${r.seconds ?? '?'} 秒，端口 3198）`;
+      msg.className = 'gen-status ok';
+    } catch (e) { msg.textContent = '启动失败：' + (e.message || e); msg.className = 'gen-status err'; }
+  };
   $('#stComfyTest', view).onclick = async () => {
     msg.textContent = '检查中…'; msg.className = 'gen-status';
     try { const rr = await comfy.health(); msg.textContent = '已连通：' + (rr.devices.join(' / ') || 'ComfyUI'); msg.className = 'gen-status ok'; }
@@ -2745,7 +2777,8 @@ function renderSettings(view) {
   };
   $('#stComfySave', view).onclick = () => {
     const g = (sel, def) => { const v = $(sel, view).value; return v === '' ? def : Number(v); };
-    comfyCfg.strength = g('#stStrength', 0);
+    comfyCfg.dir = $('#stComfyDir', view).value.trim();
+    comfyCfg.loraStrength = Math.max(0, Math.min(2, Number.isFinite(g('#stLoraStrength', 0.8)) ? g('#stLoraStrength', 0.8) : 0.8));
     comfyCfg.steps = g('#stSteps', 25);
     comfyCfg.defaultWidth = g('#stW', 1024);
     comfyCfg.defaultHeight = g('#stH', 1024);

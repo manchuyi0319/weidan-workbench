@@ -18,6 +18,9 @@ contextBridge.exposeInMainWorld('wbNative', {
   pickFile: (opts) => ipcRenderer.invoke('wb:pickFile', opts || {}),
   reveal: (root, relPath, absPath) => ipcRenderer.invoke('wb:reveal', root, relPath, absPath),
 
+  // 本机 ComfyUI 一键启动（由主进程拉起并随本次退出关闭）
+  comfyStart: (opts) => ipcRenderer.invoke('wb:comfyStart', opts || {}),
+
   // 应用更新
   getVersion: () => ipcRenderer.invoke('wb:getVersion'),
   createShortcut: () => ipcRenderer.invoke('wb:createShortcut'),

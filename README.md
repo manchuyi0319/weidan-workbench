@@ -64,7 +64,7 @@
   - Muse（官方文档未录入，通用 Ark 兼容通道；地址 / 模型 / 接口风格都可改）
   - 每个平台可改「接口地址 / 模型 ID 或接入点 / 接口风格（Ark / DashScope / Sand.ai）/ 启用」，点「校验配置」检查格式是否完整。**真实连通性由平台在你提交生成任务时验证**——本应用不内置任何平台 Key，也不代付费用。
 - **生成模型**：DeepSeek API Key、接口地址、模型、温度；「测试连接」。
-- **本机 ComfyUI**：地址默认 `http://127.0.0.1:3198`，LoRA 强度 / 步数 / 默认尺寸。
+- **本机 ComfyUI**：地址默认 `http://127.0.0.1:3198`；**「启动 ComfyUI」一键拉起本机引擎**（默认目录 `D:\ComfyUI\ComfyUI V-30.0\ComfyUI V-30.0\ComfyUI-V30`，可在设置里改；约 30–60 秒；由工作台启动的 ComfyUI 在关闭工作台时一并关闭）；生成台出图时若 ComfyUI 未启动也会**自动拉起**。可调：观澜 LoRA 强度（默认 0.8，0 = 不用 LoRA）/ 步数（25）/ 默认宽高。工作流模板 `workflows/moss-guanlan-t2i.json`：MOSS-Image 主模型 + KOOK 观澜 LoRA（`LoraLoaderModelOnly`，只改 model 不碰 clip）+ SLG(22) + KSampler 25 步 / CFG 2.5 / er_sde。
 - **云端 API 通道**：通用 HTTP 出图（地址 / 方法 / 请求头 JSON / 请求体模板 / 结果字段路径），勾选启用后出现在生成台通道下拉里。
 - **环境自检**：一键检查 工作区 / 运行方式 / ffmpeg 与配音 / DeepSeek / 线上视频平台 / ComfyUI，哪里没配好直接写怎么补。
 
@@ -115,7 +115,7 @@
 - **DeepSeek 写分镜**：按镜头数输出每镜 `口播句 / 字幕 / 画面 / 景别运镜 / 环境声`，口播语速按 4–5 字/秒折算；口播稿非空时按原意拆镜。
 - **分镜表**：逐镜可改、上下移、删除、加一镜；每镜可设参考图；每镜可单独「生成画面」「生成配音」「生成此镜视频」；配音以真实音频时长为准，变长时自动延长该镜时长。
 - **提示词规范**：HappyWan、MAGI-2 已录入官方规范；Muse、Seedance 2.6 先走通用分镜规范（拿到官方文档后只改 `prompt-guides.js` 一处）。口播句与字幕不写进视频提示词，视频提示词只负责画面、镜头、声音。
-- **两个出图通道**（adapter 统一接口）：本机 ComfyUI（`/comfyui/*` 反代到 `127.0.0.1:3198`，工作流 `workflows/moss-t2i.json`）与云端 API 通用适配器（模板变量 `{{prompt}} {{negative}} {{width}} {{height}} {{count}} {{seed}}`）。接新平台：写 `{id, label, kind, enabled, health, generate}` 挂到 `adapters/registry.js`，不动主流程。
+- **两个出图通道**（adapter 统一接口）：本机 ComfyUI（`/comfyui/*` 反代到 `127.0.0.1:3198`，工作流 `workflows/moss-guanlan-t2i.json`；代理转发前去掉浏览器 `Origin` / `Referer`，否则 ComfyUI 的 origin 校验会拿 Host 端口 3198 与工作台端口比较而返回 403）与云端 API 通用适配器（模板变量 `{{prompt}} {{negative}} {{width}} {{height}} {{count}} {{seed}}`）。接新平台：写 `{id, label, kind, enabled, health, generate}` 挂到 `adapters/registry.js`，不动主流程。
 - 桌面端内嵌服务固定本机端口 **17321**（`WB_PORT` 可改）：localStorage / IndexedDB 按端口隔离，端口固定后 Key、工作区路径、订单、自由分镜才能跨重启保留。网页模式（`node server.js`，5173）与桌面端是两套浏览器存储，数据用导出/导入 JSON 或连同一个工作区文件夹迁移。
 
 ### 成片输出规格
@@ -130,11 +130,12 @@
 node scripts/test-media.mjs        # 媒体管线：环境检测 / 真实 Edge TTS / SAPI 离线 / 真实 ffmpeg 合成（2 镜运镜+配音+字幕+AI标识 / 整片+BGM）/ 错误路径；28 项
 node scripts/test-video-api.mjs    # 视频模型适配：mock 三平台（Ark 方舟 / DashScope / Sand.ai）+ 本地服务代理，提交字段/轮询/下载/报错/取消/参数适配；35 项
 node scripts/e2e-oneclick.mjs      # 真实 Electron 桌面端端到端（临时 profile 与工作区，不碰你正在用的应用）：mock 出图 API + mock 方舟 + 真实 Edge TTS + 真实 ffmpeg；frames 入库 v1、shots 入库 v2、自由分镜存素材库、预览弹窗、设置校验、环境自检；29 项
+node scripts/test-comfyui.mjs      # 本机 ComfyUI 链路：工作流模板静态校验（观澜 LoRA / 25 步 / CFG 2.5 / er_sde）+ mock ComfyUI 复刻 origin 403 + 代理去 Origin/Referer + 提交载荷（观澜名称/强度/默认 0.8/显式 0/旧 strength 忽略）；18 项
 ```
 
 - 测试要求本机有 ffmpeg/ffprobe（`test-media` / `e2e-oneclick`）；`test-video-api` 纯 Node。
 - **线上视频平台的真实请求未在自动化里发生**（避免产生费用，也没有内置 Key）：自动化用符合官方接口格式的本地 mock 验证代码路径；你填好自己的 Key 后第一次真实生成请在 设置 → 视频生成平台 点「校验配置」，再在生成台看计费确认后提交。
-- **本机 ComfyUI 真实出图**需要在 设置 → 环境自检 里看到「ComfyUI 已连通」（先启动你的 ComfyUI，端口 3198）；没跑 ComfyUI 时可用云端 API 通道或 mock。
+- **本机 ComfyUI 真实出图**：桌面端在 设置 → 本机 ComfyUI 点「启动 ComfyUI」（或直接在生成台点「生成画面」，未启动会自动拉起），在 环境自检 里看到「ComfyUI 已连通」即可；不跑 ComfyUI 时可用云端 API 通道或 mock。MOSS + 观澜一镜约 38–50 秒（RTX 4060 8G，1024×1024 / 25 步）。
 
 ## 本地开发
 
@@ -198,12 +199,13 @@ media/tts.js          配音统一入口（Edge 优先 → SAPI 离线兜底）
 media/ffmpeg.js       ffmpeg/ffprobe 查找、能力探测、媒体信息读取
 media/assemble.js     成片合成（逐镜运镜 / 视频片段 / 配音对齐 / 字幕 ASS / AI 标识 / BGM）
 media/router.js       本地媒体接口（/api/tts、/api/media/*）
-workflows/moss-t2i.json  ComfyUI API 格式工作流
+workflows/moss-guanlan-t2i.json  ComfyUI API 格式工作流（MOSS + 观澜 LoRA，生成台出图用）
+workflows/moss-t2i.json          ComfyUI API 格式工作流（旧版柯达胶片壳，保留备用）
 server.js             本地静态服务 + ComfyUI / 云端 API 代理 + 媒体接口
 electron/main.js      桌面端主进程（内嵌服务 + 窗口 + 原生 fs/路径 IPC + 更新 IPC）
 electron/preload.js   暴露 window.wbNative（工作区读写、扫描、路径解析、选文件、在文件夹显示、更新）
 electron/updater.js   应用内更新（检查 / 下载 / 解压 / 替换并重启）
-scripts/test-media.mjs / test-video-api.mjs / e2e-oneclick.mjs  自动化测试
+scripts/test-media.mjs / test-video-api.mjs / test-comfyui.mjs / e2e-oneclick.mjs  自动化测试
 scripts/release.mjs   一键发布脚本（打包 + 同步源码 + Release）
 scripts/verify-release.mjs  发布后校验上传资产（版本号 / SHA-256 / 全量 zip 内 app.asar CRC）
 scripts/build.mjs     打包脚本

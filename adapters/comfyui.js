@@ -1,7 +1,9 @@
 // adapters/comfyui.js —— 本机 ComfyUI 适配层（经 server.js 代理 /comfyui/*）
 
 const BASE = '/comfyui';
-const WORKFLOW_URL = './workflows/moss-t2i.json';
+// MOSS + 观澜 LoRA（写实人像 / 真实质感）；基础 MOSS 文生图模板是 ./workflows/moss-t2i.json
+const WORKFLOW_URL = './workflows/moss-guanlan-t2i.json';
+const DEFAULT_LORA = 0.8;
 
 let wfRaw = null;
 
@@ -31,7 +33,7 @@ export const comfy = {
   },
 
   /** 提交生成，返回 prompt_id */
-  async submit({ prompt, negative = '', width = 1024, height = 1024, steps = 25, seed, count = 1, strength = 0, prefix = 'weidan' }) {
+  async submit({ prompt, negative = '', width = 1024, height = 1024, steps = 25, seed, count = 1, loraStrength = DEFAULT_LORA, prefix = 'weidan' }) {
     const wf = await loadWorkflow();
     if (wf['3'] && wf['3'].inputs) wf['3'].inputs.text = prompt || '';
     if (wf['6'] && wf['6'].inputs) wf['6'].inputs.text = negative || '';
@@ -45,7 +47,10 @@ export const comfy = {
       wf['7'].inputs.batch_size = Math.max(1, Math.min(4, Number(count) || 1));
     }
     if (wf['10'] && wf['10'].inputs) wf['10'].inputs.filename_prefix = String(prefix || 'weidan');
-    if (wf['12'] && wf['12'].inputs) wf['12'].inputs.strength_model = Number(strength) || 0;
+    if (wf['12'] && wf['12'].inputs) {
+      const s = Number(loraStrength);
+      wf['12'].inputs.strength_model = Number.isFinite(s) ? s : DEFAULT_LORA;
+    }
 
     const clientId = 'weidan-' + Math.random().toString(36).slice(2);
     const res = await fetch(BASE + '/prompt', {
@@ -112,10 +117,12 @@ export const comfy = {
     const cfg = (state && state.settings && state.settings.comfy) || {};
     const w = Number(width) || cfg.defaultWidth || 1024;
     const h = Number(height) || cfg.defaultHeight || 1024;
+    // 观澜 LoRA 强度：未设置 / 空 → 用默认 0.8；显式 0 表示不用 LoRA（旧版 strength 字段已废弃）
+    const ls = (cfg.loraStrength === undefined || cfg.loraStrength === null || cfg.loraStrength === '') ? DEFAULT_LORA : Number(cfg.loraStrength);
     onStatus && onStatus('提交任务…');
     const pid = await this.submit({
       prompt, negative, width: w, height: h,
-      steps: cfg.steps, seed, count, strength: cfg.strength, prefix: 'weidan',
+      steps: cfg.steps, seed, count, loraStrength: Number.isFinite(ls) ? ls : DEFAULT_LORA, prefix: 'weidan',
     });
     onStatus && onStatus('排队 / 生成中… 0s');
     const imgs = await this.wait(pid, (s) => onStatus && onStatus(`生成中… ${s}s`));

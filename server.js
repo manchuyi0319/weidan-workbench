@@ -44,6 +44,10 @@ function createHandler({ comfyUrl = DEFAULT_COMFY } = {}) {
     const headers = { ...req.headers };
     delete headers.host;
     headers.host = target.host;
+    // ComfyUI 的 origin_only_middleware 会比对 Host 与 Origin 的端口：经代理后 Host 是 127.0.0.1:3198，
+    // 浏览器的 Origin 仍是工作台端口 → 被当成跨站请求返回 403。代理是服务端直连回环地址，去掉浏览器来源头即可。
+    delete headers.origin;
+    delete headers.referer;
     const mod = target.protocol === 'https:' ? https : http;
     const preq = mod.request(
       { hostname: target.hostname, port: target.port || (target.protocol === 'https:' ? 443 : 80), path: target.pathname + target.search, method: req.method, headers, timeout: 300000 },

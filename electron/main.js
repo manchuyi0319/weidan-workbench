@@ -5,6 +5,8 @@ const { app, BrowserWindow, dialog, ipcMain, shell, Menu } = require('electron')
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const http = require('http');
+const { spawn } = require('child_process');
 const { startServer } = require('../server.js');
 const updater = require('./updater.js');
 
@@ -96,6 +98,55 @@ function createDesktopShortcut(force = false) {
     return { ok: false, error: String((e && e.message) || e) };
   }
 }
+
+// ---- 本机 ComfyUI：一键启动（只管理本进程拉起的那个子进程，退出时一并关闭）----
+let comfyChild = null;
+const COMFY_PORT = Number(process.env.WB_COMFY_PORT || 3198);
+const COMFY_DEFAULT_DIR = 'D:\\ComfyUI\\ComfyUI V-30.0\\ComfyUI V-30.0\\ComfyUI-V30';
+
+function comfyHealthy(timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    const req = http.get({ hostname: '127.0.0.1', port: COMFY_PORT, path: '/system_stats', timeout: timeoutMs }, (res) => {
+      res.resume();
+      resolve(res.statusCode === 200);
+    });
+    req.on('error', () => resolve(false));
+    req.on('timeout', () => { try { req.destroy(); } catch (e) {} resolve(false); });
+  });
+}
+
+async function startComfy(opts = {}) {
+  if (await comfyHealthy(1200)) return { ok: true, already: true };
+  if (!(comfyChild && comfyChild.exitCode === null)) {
+    const dir = String(opts.dir || process.env.WB_COMFY_DIR || COMFY_DEFAULT_DIR).trim();
+    const py = path.join(dir, 'python', 'python.exe');
+    const mainPy = path.join(dir, 'main.py');
+    if (!fs.existsSync(py) || !fs.existsSync(mainPy)) {
+      return { ok: false, error: `找不到本机 ComfyUI（${dir}）；请确认目录，或在设置里填 ComfyUI 目录` };
+    }
+    const args = ['-s', 'main.py', '--port', String(COMFY_PORT), '--preview-method', 'auto', '--disable-smart-memory', '--cuda-malloc'];
+    try {
+      comfyChild = spawn(py, args, { cwd: dir, windowsHide: true, stdio: 'ignore' });
+    } catch (e) {
+      return { ok: false, error: '启动 ComfyUI 失败：' + String((e && e.message) || e) };
+    }
+    comfyChild.on('exit', () => { comfyChild = null; });
+    comfyChild.on('error', () => { comfyChild = null; });
+  }
+  const started = Date.now();
+  while (Date.now() - started < 150000) {
+    if (await comfyHealthy(1500)) return { ok: true, already: false, seconds: Math.round((Date.now() - started) / 1000) };
+    if (!comfyChild) return { ok: false, error: 'ComfyUI 进程启动后退出（检查 D:\\ComfyUI 目录或显存 / 驱动）' };
+    await new Promise((r) => setTimeout(r, 1500));
+  }
+  return { ok: false, error: '启动 ComfyUI 超时（150 秒）' };
+}
+
+app.on('will-quit', () => {
+  if (comfyChild && comfyChild.exitCode === null) {
+    try { comfyChild.kill(); } catch (e) {}
+  }
+});
 
 function registerIpc() {
   ipcMain.handle('wb:pick', async () => {
@@ -207,6 +258,12 @@ function registerIpc() {
     fs.copyFileSync(src, dest);
     const st = fs.statSync(dest);
     return { size: st.size, type: mimeOf(targetName) };
+  });
+
+  // ---- 本机 ComfyUI 启动 ----
+  ipcMain.handle('wb:comfyStart', async (e, opts) => {
+    try { return await startComfy(opts || {}); }
+    catch (err) { return { ok: false, error: String((err && err.message) || err) }; }
   });
 
   // ---- 应用更新 ----
