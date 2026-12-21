@@ -162,7 +162,7 @@ npm run release
 # 可选：npm run release -- --notes "本次更新内容" / --skip-build / --sync-only
 ```
 
-脚本会：打包 → 压完整 zip 和快速更新包（app.asar）到 `dist/release/` 并生成 `update.json` → 把 git 跟踪的源码同步到 GitHub `main` → 创建 `v<版本>` Release 并上传三个文件。
+脚本会：**先校验打包产物 `app.asar` 的版本号/关键文件与目标版本一致（不一致直接中止）** → 压完整 zip 和快速更新包（app.asar）到 `dist/release/` 并生成 `update.json` → 把 git 跟踪的源码同步到 GitHub `main` → 创建 `v<版本>` Release 并上传三个文件。**发布后务必跑一次 `node scripts/verify-release.mjs`**：它直接校验 GitHub 上已上传的资产（update.json、app.zip 解包读版本 + SHA-256、全量 zip 内 app.asar 的 CRC32）。已存在的 Release 要替换资产（修错包）时加 `--replace`：`npm run release -- --replace --skip-build --build-dir=<dir>`。
 
 > 如果本机 `dist/微单工坊-win32-x64/微单工坊.exe` 正在运行，打包删不掉旧目录：改用 `WB_OUT_DIR=%TEMP%\wd-build node scripts/build.mjs` 打到临时目录，再 `npm run release -- --skip-build --build-dir=%TEMP%\wd-build`。
 > 前置：已 `gh auth login`（有 `repo` 权限）。脚本走 GitHub API，不依赖 `git push` 直连。
@@ -205,6 +205,7 @@ electron/preload.js   暴露 window.wbNative（工作区读写、扫描、路径
 electron/updater.js   应用内更新（检查 / 下载 / 解压 / 替换并重启）
 scripts/test-media.mjs / test-video-api.mjs / e2e-oneclick.mjs  自动化测试
 scripts/release.mjs   一键发布脚本（打包 + 同步源码 + Release）
+scripts/verify-release.mjs  发布后校验上传资产（版本号 / SHA-256 / 全量 zip 内 app.asar CRC）
 scripts/build.mjs     打包脚本
 ```
 

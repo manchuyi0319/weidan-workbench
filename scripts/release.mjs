@@ -11,6 +11,7 @@
 //   npm run release                          # 正常发布（要求工作区干净、package.json 版本已改）
 //   npm run release -- --skip-build          # 跳过打包，用 dist/ 现有产物
 //   npm run release -- --skip-build --build-dir=<dir>  # 用 WB_OUT_DIR 打出的临时目录（dist 里的程序正在运行时）
+//   npm run release -- --replace --skip-build --build-dir=<dir>  # Release 已存在时覆盖替换 3 个资产（修错包重发）
 //   npm run release -- --notes "更新说明"     # 自定义更新说明
 //   npm run release -- --notes-file notes.md # 从文件读更新说明
 //   npm run release -- --sync-only           # 只同步源码到 GitHub，不发 Release
@@ -23,6 +24,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createRequire } from 'node:module';
+
+const require = createRequire(import.meta.url);
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const OWNER = 'manchuyi0319';
@@ -36,7 +40,10 @@ const AUTHOR_EMAIL = '284166786+manchuyi0319@users.noreply.github.com';
 
 const ARGV = process.argv.slice(2);
 const flag = (name) => ARGV.includes(name);
+// 同时支持 `--name value` 与 `--name=value`（之前只认前者，按本文件注释传等号会被静默忽略 → 误用旧 dist 打包）
 const opt = (name) => {
+  const eq = ARGV.find((a) => a.startsWith(name + '='));
+  if (eq) return eq.slice(name.length + 1);
   const i = ARGV.indexOf(name);
   return i >= 0 && i + 1 < ARGV.length && !ARGV[i + 1].startsWith('--') ? ARGV[i + 1] : '';
 };
@@ -150,6 +157,33 @@ function syncSource() {
   return commit.sha;
 }
 
+/** 发布前强校验：待压缩安装目录里的 app.asar 必须就是 package.json 的目标版本，且包含关键模块 */
+function verifyBuild(appDir, version) {
+  const asarPath = path.join(appDir, 'resources', 'app.asar');
+  if (!fs.existsSync(asarPath)) die(`没找到 ${asarPath}（打包产物不完整）`);
+  let asar;
+  try { asar = require('@electron/asar'); } catch (e) { die('缺少 @electron/asar，无法校验打包产物（先 npm install）'); }
+  let pkg = null;
+  let files = [];
+  try {
+    files = asar.listPackage(asarPath).map((x) => String(x).replace(/\\/g, '/').replace(/^\/+/, ''));
+    pkg = JSON.parse(asar.extractFile(asarPath, 'package.json').toString('utf8'));
+  } catch (e) {
+    die(`读取 ${asarPath} 失败：${(e && e.message) || e}`);
+  }
+  if (String(pkg.version) !== String(version)) {
+    die(
+      `打包产物版本不一致：${appDir} 的 app.asar 是 v${pkg.version}，package.json 要求 v${version}。\n` +
+      `多半是打包到了旧 dist/（可能正被运行中的程序占用）。请用 WB_OUT_DIR=<临时目录> node scripts/build.mjs 打新产物，\n` +
+      `再用 --build-dir <临时目录>（或 --build-dir=<临时目录>）发布。`
+    );
+  }
+  const need = ['media/assemble.js', 'media/tts.js', 'media/router.js', 'adapters/video.js', 'electron/updater.js'];
+  const missing = need.filter((f) => !files.includes(f));
+  if (missing.length) die(`打包产物缺少关键文件：${missing.join(', ')}（${appDir}）`);
+  log(`打包产物校验通过：app.asar v${pkg.version}，${files.length} 个文件（${appDir}）`);
+}
+
 function main() {
   const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const version = pkg.version;
@@ -166,6 +200,8 @@ function main() {
   // 1) 打包（--build-dir 可指向 WB_OUT_DIR 打出来的临时目录，避开被运行中程序占用的 dist/）
   const buildDir = opt('--build-dir') ? path.resolve(opt('--build-dir')) : path.join(ROOT, 'dist');
   const appDir = path.join(buildDir, APP_DIR_NAME);
+  if (opt('--build-dir')) log(`使用指定打包目录：${appDir}`);
+  else if (flag('--skip-build')) log(`未指定 --build-dir，使用默认 dist：${appDir}`);
   if (!flag('--skip-build')) {
     log('打包 Windows x64 应用（scripts/build.mjs）');
     const env = {
@@ -175,9 +211,10 @@ function main() {
     const r = spawnSync(process.execPath, [path.join(ROOT, 'scripts', 'build.mjs')], { cwd: ROOT, stdio: 'inherit', env });
     if (r.status !== 0) die('打包失败');
   } else {
-    log('跳过打包，使用 dist/ 现有产物');
+    log('跳过打包，使用已打好的产物');
   }
   if (!fs.existsSync(path.join(appDir, EXE_NAME))) die(`没找到打包产物：${appDir}\\${EXE_NAME}`);
+  verifyBuild(appDir, version);
 
   // 2) 压缩 zip（排除调试日志）
   const relDir = path.join(ROOT, 'dist', 'release');
@@ -222,16 +259,32 @@ function main() {
     return;
   }
 
-  // 4) 建 Release 并上传安装包
-  const exists = ghApi('GET', `repos/${SLUG}/releases/tags/${tag}`, undefined, { allowFail: true });
-  if (exists) die(`Release ${tag} 已存在。要重发先执行 gh release delete ${tag} --yes`);
-
+  // 4) 建 Release 并上传安装包（--replace：Release 已存在时覆盖替换资产，用于修错包重发）
   const notesText = opt('--notes-file')
     ? fs.readFileSync(path.resolve(ROOT, opt('--notes-file')), 'utf8')
     : (opt('--notes') ||
       `### 微单工坊 ${tag}\n\n- 应用内更新：启动后自动检查新版本，点击左侧提示即可下载、替换并重启完成升级（Electron 运行时不变时只下载约 0.2 MB 的应用补丁）\n- 用户数据只存本机工作区，更新不上传任何数据\n`);
   const notesPath = path.join(os.tmpdir(), `weidan-release-notes-${process.pid}.md`);
   fs.writeFileSync(notesPath, notesText, 'utf8');
+
+  const exists = ghApi('GET', `repos/${SLUG}/releases/tags/${tag}`, undefined, { allowFail: true });
+  if (exists) {
+    if (!flag('--replace')) {
+      try { fs.rmSync(notesPath, { force: true }); } catch (e) {}
+      die(`Release ${tag} 已存在。要覆盖修包加 --replace；或先执行 gh release delete ${tag} --yes`);
+    }
+    log(`Release ${tag} 已存在：--replace 覆盖替换 3 个资产（全量 ${(zipSize / 1048576).toFixed(1)} MB / 快速包 ${(appZipSize / 1024).toFixed(0)} KB / update.json）`);
+    const upAll = spawnSync('gh', ['release', 'upload', tag, zipPath, appZipPath, manifestPath, '--repo', SLUG, '--clobber'], { cwd: ROOT, stdio: 'inherit' });
+    if (upAll.status !== 0) { try { fs.rmSync(notesPath, { force: true }); } catch (e) {} die('替换 Release 资产失败'); }
+    if (opt('--notes') || opt('--notes-file')) {
+      const ed = spawnSync('gh', ['release', 'edit', tag, '--repo', SLUG, '--notes-file', notesPath], { cwd: ROOT, stdio: 'inherit' });
+      if (ed.status !== 0) log('⚠️ 更新说明编辑失败（资产已替换成功，可稍后手动改说明）');
+    }
+    try { fs.rmSync(notesPath, { force: true }); } catch (e) {}
+    log(`替换发布完成：https://github.com/${SLUG}/releases/tag/${tag}（源码 ${String(sha).slice(0, 7)}，快速包 ${(appZipSize / 1024).toFixed(0)} KB）`);
+    return;
+  }
+
   log(`创建 Release ${tag} 并上传完整安装包（${(zipSize / 1048576).toFixed(1)} MB，上传需要一点时间）`);
   const r = spawnSync('gh', ['release', 'create', tag, zipPath, '--repo', SLUG, '--target', 'main', '--title', `微单工坊 ${tag}`, '--notes-file', notesPath], {
     cwd: ROOT,
